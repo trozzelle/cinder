@@ -16,7 +16,7 @@ Please read these core project documents to understand Cinder's architecture, te
 
 Cinder targets Apple Silicon macOS (`arm64`, macOS 15.0+) with **System Integrity Protection (SIP) enabled**.
 
-- **Metal-only / CPU development** requires only an Apple Silicon Mac, Xcode Command Line Tools (`clang`, `make`), and the [`macrdna`](https://github.com/trozzelle/macrdna) SDK (`brew install trozzelle/tap/macrdna` or `MACRDNA_HOME`) for building `cinder-infer`/`cinder-serve` against `libmacrdna_metal.dylib`. No AMD eGPU or `TinyGPU.app` is needed to run the offline test suites or Metal 4 engine tests.
+- **Metal-only / CPU development** requires an Apple Silicon Mac, Xcode Command Line Tools (`clang`, `make`), CMake (`>= 3.25`) + Ninja (`brew install cmake ninja`), and the [`macrdna`](https://github.com/trozzelle/macrdna) SDK (`brew install trozzelle/tap/macrdna` or `MACRDNA_HOME`) for building `cinder-infer`/`cinder-serve` against `libmacrdna_metal.dylib`. No AMD eGPU or `TinyGPU.app` is needed to run the offline test suites or Metal 4 engine tests.
 - **R9700 HIP 7 development** additionally requires an AMD Radeon AI PRO R9700 over Thunderbolt 5 and `macrdna` (`macrdna setup` for `TinyGPU.app`, `macrdnad`, `libamdhip64.dylib`, and `macrdna-hipcc`).
 
 ## Building & Testing
@@ -34,7 +34,7 @@ make -j"$(sysctl -n hw.ncpu)" test-asan-cpu
 # Full ASan/UBSan suite including Metal 4 tests (requires Apple Silicon Metal)
 make -j"$(sysctl -n hw.ncpu)" test-asan
 
-# llvm-cov offline coverage report over the headless CPU suite (build/cov/)
+# llvm-cov offline coverage report over the headless CPU suite (build/cmake-cov/)
 make coverage
 
 # Installer, prefix staging, Mach-O relocatability, dist archive, .pkg & Homebrew formula checks

@@ -342,41 +342,35 @@ def extract_local_quoted_includes(src: str) -> set[str]:
     return out
 
 
-def extract_makefile_var_items(makefile_src: str, var_name: str) -> set[str]:
-    """Parse a Makefile variable assignment (including backslash continuations)."""
-    lines = makefile_src.splitlines()
-    start_re = re.compile(rf"^\s*{re.escape(var_name)}\s*(::=|:=|\+=|\?=|=)(.*)$")
+def extract_cmake_kernel_items(cmake_src: str, var_name: str) -> set[str]:
+    """Parse a CMake set(<var_name> ...) or list(APPEND <var_name> ...) kernel list,
+    resolving ${CINDER_KERNELS_DIR} to 'kernels'."""
+    cleaned = "\n".join(line.split("#", 1)[0] for line in cmake_src.splitlines())
+    set_re = re.compile(rf"\bset\s*\(\s*{re.escape(var_name)}\b(.*?)\)", re.DOTALL)
+    append_re = re.compile(
+        rf"\blist\s*\(\s*APPEND\s+{re.escape(var_name)}\b(.*?)\)", re.DOTALL
+    )
     tokens: set[str] = set()
-    has_value = False
-    i = 0
-    while i < len(lines):
-        m = start_re.match(lines[i])
-        if not m:
-            i += 1
-            continue
-        op = m.group(1)
-        chunk = m.group(2)
-        rhs_tokens: list[str] = []
-        while True:
-            no_comment = chunk.split("#", 1)[0]
-            cont = no_comment.rstrip().endswith("\\")
-            body = no_comment.rstrip()[:-1] if cont else no_comment
-            rhs_tokens.extend(body.split())
-            if not cont or i + 1 >= len(lines):
-                break
-            i += 1
-            chunk = lines[i]
-        if op == "+=":
-            tokens.update(rhs_tokens)
-            has_value = True
-        elif op == "?=":
-            if not has_value:
-                tokens = set(rhs_tokens)
-                has_value = True
+    events: list[tuple[int, str, str]] = []
+    for m in set_re.finditer(cleaned):
+        events.append((m.start(), "set", m.group(1)))
+    for m in append_re.finditer(cleaned):
+        events.append((m.start(), "append", m.group(1)))
+    events.sort(key=lambda item: item[0])
+
+    tok_re = re.compile(r'"([^"]+)"|(\S+)')
+    for _, kind, body in events:
+        parsed: list[str] = []
+        for tm in tok_re.finditer(body):
+            raw = (tm.group(1) if tm.group(1) is not None else tm.group(2)).strip()
+            if not raw:
+                continue
+            resolved = raw.replace("${CINDER_KERNELS_DIR}", "kernels")
+            parsed.append(resolved)
+        if kind == "set":
+            tokens = set(parsed)
         else:
-            tokens = set(rhs_tokens)
-            has_value = True
-        i += 1
+            tokens.update(parsed)
     return tokens
 
 
@@ -688,7 +682,7 @@ def check_shared_kernel_primitives(root: pathlib.Path) -> list[str]:
 METAL4_QUANT_PREFIX = "metal4_quant_"
 
 
-def check_metal4_kernel_seams(root: pathlib.Path, makefile_src: str) -> list[str]:
+def check_metal4_kernel_seams(root: pathlib.Path, kernels_cmake_src: str) -> list[str]:
     """Companion Metal 4 (-std=metal4.0) kernel seam. Passes vacuously while neither
     metal4_ops.metal nor any metal4_quant_*.metal exists; wiring rules apply as soon as
     either appears. Leak checks always apply to any metal4_ops/metal4_mpp that exists."""
@@ -717,11 +711,11 @@ def check_metal4_kernel_seams(root: pathlib.Path, makefile_src: str) -> list[str
     if not mpp_p.is_file():
         errs.append("missing expected file: kernels/metal4/core/metal4_mpp.metal (Metal 4 shared matrix-core scaffold)")
 
-    mk_items = extract_makefile_var_items(makefile_src, "ENGINE_METAL4_KERNEL_SRCS")
+    cmake_items = extract_cmake_kernel_items(kernels_cmake_src, "CINDER_METAL4_KERNEL_SRCS")
     for p in (ops_p, mpp_p):
         rel = p.relative_to(root).as_posix()
-        if p.is_file() and rel not in mk_items:
-            errs.append(f"{rel}: missing from ENGINE_METAL4_KERNEL_SRCS in Makefile")
+        if p.is_file() and rel not in cmake_items:
+            errs.append(f"{rel}: missing from CINDER_METAL4_KERNEL_SRCS in cmake/CinderKernels.cmake")
 
     ops_includes = (
         extract_local_quoted_includes(ops_p.read_text(encoding="utf-8")) if ops_p.is_file() else set()
@@ -746,8 +740,8 @@ def check_metal4_kernel_seams(root: pathlib.Path, makefile_src: str) -> list[str
             errs.extend(check_kernel_modularity(rel, src, GGML_IN_MLX_PAT, "GGML kernel leaked into metal4_quant_mlx"))
         if ops_p.is_file() and krel not in ops_includes:
             errs.append(f"{rel}: not #included by kernels/metal4/metal4_ops.metal")
-        if rel not in mk_items:
-            errs.append(f"{rel}: missing from ENGINE_METAL4_KERNEL_SRCS in Makefile")
+        if rel not in cmake_items:
+            errs.append(f"{rel}: missing from CINDER_METAL4_KERNEL_SRCS in cmake/CinderKernels.cmake")
     return errs
 
 
@@ -850,7 +844,7 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
     # 5. Modular per-format GPU kernels, cross-include isolation, and build wiring.
     metal_ops_src = read_rel("kernels/metal/metal_ops.metal")
     hip_ops_src = read_rel("kernels/hip/r9700_ops.hip")
-    makefile_src = read_rel("Makefile")
+    kernels_cmake_src = read_rel("cmake/CinderKernels.cmake")
 
     for rel, src in (
         ("kernels/metal/metal_ops.metal", metal_ops_src),
@@ -882,14 +876,14 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
 
     metal_ops_includes = extract_local_quoted_includes(metal_ops_src) if metal_ops_src else set()
     hip_ops_includes = extract_local_quoted_includes(hip_ops_src) if hip_ops_src else set()
-    makefile_metal_srcs = (
-        extract_makefile_var_items(makefile_src, "ENGINE_METAL_KERNEL_SRCS")
-        if makefile_src
+    cmake_metal_srcs = (
+        extract_cmake_kernel_items(kernels_cmake_src, "CINDER_METAL_KERNEL_SRCS")
+        if kernels_cmake_src
         else set()
     )
-    makefile_hip_srcs = (
-        extract_makefile_var_items(makefile_src, "ENGINE_HIP_KERNEL_SRCS")
-        if makefile_src
+    cmake_hip_srcs = (
+        extract_cmake_kernel_items(kernels_cmake_src, "CINDER_HIP_KERNEL_SRCS")
+        if kernels_cmake_src
         else set()
     )
 
@@ -902,8 +896,8 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
             errors.extend(check_forbidden_includes(rel, src, ["quant_*.metal", "metal4_quant_*.metal"]))
             if krel not in metal_ops_includes:
                 errors.append(f"{rel}: not #included by kernels/metal/metal_ops.metal")
-            if rel not in makefile_metal_srcs:
-                errors.append(f"{rel}: missing from ENGINE_METAL_KERNEL_SRCS in Makefile")
+            if rel not in cmake_metal_srcs:
+                errors.append(f"{rel}: missing from CINDER_METAL_KERNEL_SRCS in cmake/CinderKernels.cmake")
 
         for path in sorted(kernels_dir.rglob("quant_*.hip")):
             rel = path.relative_to(root).as_posix()
@@ -912,8 +906,8 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
             errors.extend(check_forbidden_includes(rel, src, ["quant_*.hip"]))
             if krel not in hip_ops_includes:
                 errors.append(f"{rel}: not #included by kernels/hip/r9700_ops.hip")
-            if makefile_src and rel not in makefile_hip_srcs:
-                errors.append(f"{rel}: missing from ENGINE_HIP_KERNEL_SRCS in Makefile")
+            if kernels_cmake_src and rel not in cmake_hip_srcs:
+                errors.append(f"{rel}: missing from CINDER_HIP_KERNEL_SRCS in cmake/CinderKernels.cmake")
 
         for path in sorted([*kernels_dir.rglob("*.hip"), *kernels_dir.rglob("*.cuh")]):
             krel = path.relative_to(kernels_dir).as_posix()
@@ -922,7 +916,7 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
             rel = path.relative_to(root).as_posix()
             errors.extend(check_forbidden_includes(rel, path.read_text(encoding="utf-8"), ["cuda_wmma.cuh"]))
     # 6. Companion Metal 4 kernel seam (vacuous until metal4_ops.metal / metal4_quant_*.metal exist).
-    errors.extend(check_metal4_kernel_seams(root, makefile_src))
+    errors.extend(check_metal4_kernel_seams(root, kernels_cmake_src))
 
     # 7. Shared kernel primitive anti-duplication (metal_common/metal_mma/metal4_mpp, hip_common/hip_wmma).
     errors.extend(check_shared_kernel_primitives(root))
@@ -982,7 +976,7 @@ def run_self_tests() -> None:
     assert len(check_forbidden_includes("quant_exl3.metal", '#include "quant_mlx.metal"\n', ["quant_*.metal"])) == 1
     assert check_forbidden_includes("quant_exl3.metal", '#include "metal_common.metal"\n', ["quant_*.metal"]) == []
 
-    # 5. Kernel modularity, local quoted includes, and Makefile wiring parser.
+    # 5. Kernel modularity, local quoted includes, and CMake wiring parser.
     assert check_kernel_modularity("k.metal", "// matmul_mlx_q4_g64\n", CORE_QUANT_PAT, "x") == []
     assert len(check_kernel_modularity("k.metal", "kernel void matmul_fp8_e4m3() {}\nkernel void moe_gate_up_swiglu_awq() {}\nkernel void embed_lookup_exl3() {}\nkernel void matmul_fitq_gemv() {}\n", CORE_QUANT_PAT, "x")) == 4
     assert len(check_kernel_modularity("quant_ggml.hip", "void matmul_mlx_q4_g64() {}\nvoid moe_gate_up_swiglu_mlx_q4_g64() {}\nvoid embed_lookup_mlx() {}\n", MLX_IN_GGML_PAT, "x")) == 3
@@ -993,14 +987,16 @@ def run_self_tests() -> None:
         '#include <quant_bad.metal>\n#include "/abs/quant_bad.metal"\n'
         '#include "../escape/quant_bad2.metal"\n// #include "metal/quant/quant_comment.metal"\n'
     ) == {"metal/quant/quant_ggml.metal", "metal/quant/quant_mlx.metal"}
-    mk_items = extract_makefile_var_items(
-        "ENGINE_METAL_KERNEL_SRCS := old.metal\n"
-        "ENGINE_METAL_KERNEL_SRCS ::= \\\n\tkernels/metal/quant/quant_ggml.metal \\\n\tkernels/metal/quant/quant_mlx.metal # comment\n"
-        "ENGINE_METAL_KERNEL_SRCS += kernels/metal/quant/quant_exl3.metal\n"
-        "ENGINE_METAL_KERNEL_SRCS ?= ignored.metal\n",
-        "ENGINE_METAL_KERNEL_SRCS",
+    cmake_items = extract_cmake_kernel_items(
+        'set(CINDER_METAL_KERNEL_SRCS "old.metal")\n'
+        'set(CINDER_METAL_KERNEL_SRCS\n'
+        '  "${CINDER_KERNELS_DIR}/metal/quant/quant_ggml.metal"\n'
+        '  "${CINDER_KERNELS_DIR}/metal/quant/quant_mlx.metal" # comment\n'
+        ')\n'
+        'list(APPEND CINDER_METAL_KERNEL_SRCS "${CINDER_KERNELS_DIR}/metal/quant/quant_exl3.metal")\n',
+        "CINDER_METAL_KERNEL_SRCS",
     )
-    assert mk_items == {
+    assert cmake_items == {
         "kernels/metal/quant/quant_ggml.metal",
         "kernels/metal/quant/quant_mlx.metal",
         "kernels/metal/quant/quant_exl3.metal",
@@ -1069,12 +1065,13 @@ def run_metal4_self_tests() -> None:
         K + "metal/core/metal_common.metal": "inline float f16_bits_to_f32(ushort b) { return 0.0f; }\n",
         K + "hip/core/hip_common.hip": "__device__ __forceinline__ float wave32_sum(float v) { return v; }\n",
     }
-    mk_full = (
-        "ENGINE_METAL4_KERNEL_SRCS := \\\n"
-        "\tkernels/metal4/metal4_ops.metal \\\n"
-        "\tkernels/metal4/core/metal4_mpp.metal \\\n"
-        "\tkernels/metal4/quant/metal4_quant_ggml.metal \\\n"
-        "\tkernels/metal4/quant/metal4_quant_mlx.metal\n"
+    cmake_full = (
+        "set(CINDER_METAL4_KERNEL_SRCS\n"
+        '  "${CINDER_KERNELS_DIR}/metal4/metal4_ops.metal"\n'
+        '  "${CINDER_KERNELS_DIR}/metal4/core/metal4_mpp.metal"\n'
+        '  "${CINDER_KERNELS_DIR}/metal4/quant/metal4_quant_ggml.metal"\n'
+        '  "${CINDER_KERNELS_DIR}/metal4/quant/metal4_quant_mlx.metal"\n'
+        ")\n"
     )
     good = {
         **common,
@@ -1092,15 +1089,15 @@ def run_metal4_self_tests() -> None:
             "kernel void matmul_mpp_mlx() { float x = mpp_tile_helper(1.0f); }\n"
         ),
         K + "metal/quant/quant_ggml.metal": "kernel void matmul_q4_k() {}\n",
-        "Makefile": mk_full,
+        "cmake/CinderKernels.cmake": cmake_full,
     }
 
-    def run(files: dict[str, str], makefile: str | None = None) -> list[str]:
+    def run(files: dict[str, str], cmake_src: str | None = None) -> list[str]:
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             _write_tree(root, files)
-            mk = files.get("Makefile", "") if makefile is None else makefile
-            return check_metal4_kernel_seams(root, mk) + check_shared_kernel_primitives(root)
+            ck = files.get("cmake/CinderKernels.cmake", "") if cmake_src is None else cmake_src
+            return check_metal4_kernel_seams(root, ck) + check_shared_kernel_primitives(root)
 
     def with_file(rel: str, text: str | None, base: dict[str, str] | None = None) -> dict[str, str]:
         out = dict(good if base is None else base)
@@ -1110,34 +1107,34 @@ def run_metal4_self_tests() -> None:
             out[rel] = text
         return out
 
-    # Vacuous pass: no Metal 4 kernel files at all (PR 1 state), with or without Makefile var.
-    assert run(dict(common, **{"Makefile": ""})) == []
-    assert run(dict(common, **{"Makefile": "ENGINE_METAL_KERNEL_SRCS := a\n"})) == []
+    # Vacuous pass: no Metal 4 kernel files at all, with or without CMake var.
+    assert run(dict(common, **{"cmake/CinderKernels.cmake": ""})) == []
+    assert run(dict(common, **{"cmake/CinderKernels.cmake": "set(CINDER_METAL_KERNEL_SRCS a)\n"})) == []
     # A lone metal4_mpp.metal does not activate wiring rules (no ops/quant yet).
-    assert run(dict(common, **{K + "metal4/core/metal4_mpp.metal": "inline float h(float x) { return x; }\n", "Makefile": ""})) == []
+    assert run(dict(common, **{K + "metal4/core/metal4_mpp.metal": "inline float h(float x) { return x; }\n", "cmake/CinderKernels.cmake": ""})) == []
     # Fully wired positive case (own-format quant_ggml include, shared headers, mpp helper use).
     assert run(good) == []
     # ops-only (no quant yet) is active: requires itself + mpp wired.
-    ops_only = {**common, K + "metal4/metal4_ops.metal": '#include "metal4/core/metal4_mpp.metal"\n', K + "metal4/core/metal4_mpp.metal": "", "Makefile": mk_full}
+    ops_only = {**common, K + "metal4/metal4_ops.metal": '#include "metal4/core/metal4_mpp.metal"\n', K + "metal4/core/metal4_mpp.metal": "", "cmake/CinderKernels.cmake": cmake_full}
     assert run(ops_only) == []
-    assert len(run(ops_only, makefile="")) == 2
+    assert len(run(ops_only, cmake_src="")) == 2
 
-    # a/b. Wiring: not #included in ops / not in Makefile / ops or mpp missing / unwired ops+mpp.
+    # a/b. Wiring: not #included in ops / not in CMake / ops or mpp missing / unwired ops+mpp.
     errs = run(with_file(K + "metal4/metal4_ops.metal", '#include "metal4/core/metal4_mpp.metal"\n#include "metal4/quant/metal4_quant_ggml.metal"\n'))
     assert len(errs) == 1 and "metal4_quant_mlx.metal: not #included by kernels/metal4/metal4_ops.metal" in errs[0]
-    mk_no_mlx = mk_full.replace(" \\\n\tkernels/metal4/quant/metal4_quant_mlx.metal", "")
-    errs = run(good, makefile=mk_no_mlx)
-    assert len(errs) == 1 and "metal4_quant_mlx.metal: missing from ENGINE_METAL4_KERNEL_SRCS" in errs[0]
+    cmake_no_mlx = cmake_full.replace('  "${CINDER_KERNELS_DIR}/metal4/quant/metal4_quant_mlx.metal"\n', "")
+    errs = run(good, cmake_src=cmake_no_mlx)
+    assert len(errs) == 1 and "metal4_quant_mlx.metal: missing from CINDER_METAL4_KERNEL_SRCS" in errs[0]
     errs = run(with_file(K + "metal4/metal4_ops.metal", None))
     assert len(errs) == 1 and "metal4_ops.metal (required by metal4_quant_*.metal)" in errs[0]
     errs = run(with_file(K + "metal4/core/metal4_mpp.metal", None))
     assert any("metal4_mpp.metal" in e and "missing expected file" in e for e in errs)
-    errs = run(good, makefile="ENGINE_METAL4_KERNEL_SRCS := kernels/metal4/quant/metal4_quant_ggml.metal kernels/metal4/quant/metal4_quant_mlx.metal\n")
-    assert len(errs) == 2 and all("missing from ENGINE_METAL4_KERNEL_SRCS" in e for e in errs)
+    errs = run(good, cmake_src='set(CINDER_METAL4_KERNEL_SRCS "${CINDER_KERNELS_DIR}/metal4/quant/metal4_quant_ggml.metal" "${CINDER_KERNELS_DIR}/metal4/quant/metal4_quant_mlx.metal")\n')
+    assert len(errs) == 2 and all("missing from CINDER_METAL4_KERNEL_SRCS" in e for e in errs)
     # Only the Metal 3.1 variable present does not satisfy the Metal 4 variable.
-    assert len(run(good, makefile=mk_full.replace("METAL4_", "METAL_"))) == 4
-    # A metal4_quant file alone (no ops) must fail even when Makefile lists it.
-    quant_only = {**common, K + "metal4/quant/metal4_quant_ggml.metal": "", "Makefile": mk_full}
+    assert len(run(good, cmake_src=cmake_full.replace("METAL4_", "METAL_"))) == 4
+    # A metal4_quant file alone (no ops) must fail even when CMake lists it.
+    quant_only = {**common, K + "metal4/quant/metal4_quant_ggml.metal": "", "cmake/CinderKernels.cmake": cmake_full}
     assert len(run(quant_only)) >= 2
 
     # c. Cross-format includes (metal4_quant_a -> metal4_quant_b, -> other format's quant_*.metal).
@@ -1194,7 +1191,7 @@ def run_metal4_self_tests() -> None:
     assert len(errs) == 1 and "owned by kernels/hip/core/hip_common.hip" in errs[0]
     assert len(run(with_file(K + "hip/quant/quant_mlx.hip", "void f(float v) { v += __shfl_down(v, 16, 32); }\n", base=with_wmma))) == 1
     # Missing required owner files are reported (metal_common/hip_common are mandatory).
-    errs = run({"Makefile": ""})
+    errs = run({"cmake/CinderKernels.cmake": ""})
     assert len(errs) == 2 and all("missing expected file" in e for e in errs)
 
 

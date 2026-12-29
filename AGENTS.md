@@ -10,7 +10,7 @@ Cinder is a heterogeneous Apple Silicon Metal 4 + AMD Radeon AI PRO R9700 (`1002
 2. **External `macrdna` Dependency (`trozzelle/macrdna`):**
    - All userspace AMD RDNA driver, `TinyGPU.app` bridge, `macrdnad` daemon, Wire protocol, `libmacrdna_metal.dylib`, `libamdhip64.dylib`, `macrdna-hipcc`, `macrdna-stat`, power management, and multi-device GPU scheduler code lives in `macrdna`, not in Cinder.
    - Cinder discovers the `macrdna` SDK via `MACRDNA_HOME` → `pkg-config --variable=prefix macrdna-metal` → `macrdna sdk prefix` → `~/.local/macrdna` → `/opt/macrdna` → `/opt/homebrew/opt/macrdna/libexec` → `/usr/local/opt/macrdna/libexec`.
-   - Cinder's engine links against `<macrdna/metal.h>` / `libmacrdna_metal.dylib`, compiles `engine/kernels/r9700_ops.hip` with `macrdna-hipcc`, loads `libamdhip64.dylib` dynamically at runtime, and probes `macrdnad` health via `macrdna-stat --socket <sock> --json` (zero wire-protocol code in Cinder).
+   - Cinder's engine links against `<macrdna/metal.h>` / `libmacrdna_metal.dylib`, compiles `kernels/hip/r9700_ops.hip` with `macrdna-hipcc`, loads `libamdhip64.dylib` dynamically at runtime, and probes `macrdnad` health via `macrdna-stat --socket <sock> --json` (zero wire-protocol code in Cinder).
    - Default daemon socket resolution is `$MACRDNA_SOCKET` → `$CINDER_SOCKET` (legacy alias) → `/tmp/macrdnad.sock`.
 3. **Thunderbolt 5 & R9700 Execution Constraints:**
    - GPU: AMD Radeon AI PRO R9700 (`1002:7551`, `gfx1201` / Navi 48, 64 CUs, 32 GB GDDR6, 64 MB Infinity Cache).
@@ -28,7 +28,7 @@ Cinder is a heterogeneous Apple Silicon Metal 4 + AMD Radeon AI PRO R9700 (`1002
 Use `macrdna gpu` (from your installed `macrdna` SDK) to coordinate live GPU tests, parity checks, and benchmarks across concurrent sessions or `git worktree`s:
 
 - **Device targeting & parallelism:**
-  - `--device metal` (Metal 4-only tests/gates such as `make exact-gate`, `make perf-gate`, `make test-engine-fp8-metal`, `make test-engine-exl3-metal`) runs in parallel with R9700 workloads without disturbing resident R9700 services.
+  - `--device metal` (Metal 4-only tests/gates such as `make exact-gate`, `make perf-gate`, `ctest --preset asan-metal -R test_engine_fp8_metal`, `ctest --preset asan-metal -R test_engine_exl3_metal`) runs in parallel with R9700 workloads without disturbing resident R9700 services.
   - `--device r9700` (R9700 HIP 7 runs) automatically yields managed LaunchAgents (`com.cinder.serve`) before execution and restores them once the R9700 queue drains (pass `--no-yield` to opt out).
   - `--device both` / `all` (heterogeneous dual-GPU `layer-split`, `expert-split`, `speculative`, `prefill-decode` runs) uses strict FIFO head-of-line reservation so single-GPU bursts cannot starve dual-GPU jobs.
 - **Sync & async workflows:**
@@ -37,17 +37,26 @@ Use `macrdna gpu` (from your installed `macrdna` SDK) to coordinate live GPU tes
   - Maintenance / manual exclusivity: `macrdna gpu pause <metal|r9700|both> [--reason TEXT] [--stop-services]` and `macrdna gpu resume <metal|r9700|both>`.
 - **Service & process hygiene:** Never kill unmanaged GPU processes or `macrdnad`; `macrdna gpu` handles managed `launchd` model server yielding cleanly via `launchctl`.
 
+## Layered Architecture & CMake Build (`docs/adr/0006-project-structure-and-build-architecture.md`)
+
+Cinder uses CMake + Ninja (`CMakeLists.txt`, `CMakePresets.json`, `cmake/*.cmake`) with a thin `Makefile` shim (`make cli engine serve test-asan-cpu fuzz lint format-check`). All C++ headers under `src/` use subsystem-qualified `#include`s (`-Isrc` only); shaders under `kernels/` compile with `-Ikernels`.
+
+- **Zero-GPU layers (L0–L3, L3S, CLI):** `src/{base,core,quant,formats,text,fit}/`, `src/scope/store/`, `src/cli/` (`cinder_base`..`cinder_fit`, `cinder_scope_store`, `cinder_cli`) — zero Metal/HIP/CUDA/`macrdna` includes or linkage.
+- **GPU & vertical layers (L4–L8):** `src/backend/{common,cpu,metal,hip}/`, `src/modalities/{vision,audio,stt,tts,inkling2}/`, `src/runtime/`, `src/scope/`, `src/server/`, `apps/{cinder,cinder-infer,cinder-serve}/`, `kernels/{shared,metal,metal4,hip}/`, `tui/`.
+- **Scoped contributor guides:** [src/formats/AGENTS.md](src/formats/AGENTS.md), [src/backend/AGENTS.md](src/backend/AGENTS.md), [kernels/AGENTS.md](kernels/AGENTS.md), [tests/AGENTS.md](tests/AGENTS.md).
+- **Mechanical guards:** `make check-architecture` (DAG, zero-GPU isolation, `<= 800` LOC ceiling & `tools/loc_budget.json` ratchet), `make check-format-seams`, `make check-runtime-seams`, `make check-serving-seams`.
+
 ## Inference Engine Format Encapsulation Contract (`docs/adr/0002-weight-format-encapsulation-contract.md`)
 
 When implementing a new weight format (e.g., EXL3, FP8, AWQ, GPTQ, ParoQuant) or modifying an existing one (GGUF, MLX Affine), you MUST preserve these non-negotiable architectural seams:
 
-1. **Keep `GgmlType` pure GGUF:** Never add non-GGUF enum values (`>= 100` or private format IDs) to `enum class GgmlType` in `engine/model_config.h`. Non-GGUF formats use `WeightFormat::<Fmt>` + `GgmlType::Unknown` and carry layout/metadata in `WeightBundle` (`PlaneLayout`, `tile_r`/`tile_k`, `bits`, `group_size`, `format_flags`, `format_meta[2]`).
-2. **Keep core engine files format-agnostic (allowlist rule):** Only format-owning modules (`model_config.h`, `gguf.*`, `ggml_dequant.*`, `*_safetensors.*`, `quant_format.*`/`quant_*.*`, `metal_quant_*.*`, `hip_quant_*.*`) may reference `WeightFormat::*`. Route all format validation, slicing, dequantization, and dispatch through `QuantCpuOps`, `MetalQuantOps`/`MetalQuantRegistry`, `HipQuantOps`/`HipQuantRegistry`, and the shared `weight_plane_*_span()` helpers in `engine/quant_format.{h,cpp}`.
+1. **Keep `GgmlType` pure GGUF:** Never add non-GGUF enum values (`>= 100` or private format IDs) to `enum class GgmlType` in `src/core/model_config.h`. Non-GGUF formats use `WeightFormat::<Fmt>` + `GgmlType::Unknown` and carry layout/metadata in `WeightBundle` (`PlaneLayout`, `tile_r`/`tile_k`, `bits`, `group_size`, `format_flags`, `format_meta[2]`).
+2. **Keep core engine files format-agnostic (allowlist rule):** Only format-owning modules (`src/core/model_config.h`, `src/formats/{gguf,fitq_store,*_safetensors}.*`, `src/quant/{ggml_dequant,quant_*}.*`, `src/fit/quant_isq.*`, `src/backend/{metal,hip}/quant/{metal,hip}_quant_*.*`) may reference `WeightFormat::*`. Route all format validation, slicing, dequantization, and dispatch through `QuantCpuOps`, `MetalQuantOps`/`MetalQuantRegistry`, `HipQuantOps`/`HipQuantRegistry`, and `weight_plane_*_span()` in `src/quant/quant_format.{h,cpp}`.
 3. **Native multi-plane & 2D layouts — no boot-time 1D repacking:** Expose multi-tensor or 2D tiled formats natively via `ModelStore::materialize_bundle()` using `PlaneLayout` (`RowMajor`, `Tiled2D`, `InputVec`, `OutputVec`, `OpaqueBlob`). Fail fast with `-ENOTSUP` before reserving scratch in `materialize_tensor()` for non-1-plane formats.
-4. **Multi-plane VRAM accounting:** Always use `TensorView::total_nbytes()` or `weight_plane_*_span()` (never raw `tv.nbytes`) across `engine/scheduler.cpp`, `engine/scheduler_exec.cpp`, `engine/backend_metal.mm`, and `engine/backend_hip.cpp`.
-5. **Compose shared container plumbing & keep loaders isolated:** Reuse `SafetensorsHfArchive` (`engine/safetensors_hf.{h,cpp}`) for new safetensors-backed formats and wire detection strictly in `open_model_store()` (`engine/model_store.cpp`); never couple `gguf.*`, `safetensors_hf.*`, or `*_safetensors.*` to other format loaders.
-6. **Modular per-format GPU kernels, shared primitives & device tables:** Put format kernels in dedicated `engine/kernels/quant_<fmt>.{metal,hip}` files (`#include`d in `metal_ops.metal`/`r9700_ops.hip` and listed in `ENGINE_METAL_KERNEL_SRCS` in `Makefile`), never cross-include `quant_*` kernel files or duplicate helpers owned by `metal_common.metal`/`hip_common.hip` (or inline raw `__shfl_down`/`__shfl_xor` in `quant_*.hip`), and keep format-owned shared LUTs/codebooks inside each handler's opaque `state` (`MTLDevice` in `MetalQuantOps::init_pipelines`, `HipQuantDeviceOps` in `HipQuantOps::load_functions`/`reset`).
-7. **Mechanical guard:** Run `make check-format-seams` (also enforced automatically inside `make test-asan`). Read `docs/adr/0002-weight-format-encapsulation-contract.md` (including its Owning-Module Seam Map) before editing format or backend upload code.
+4. **Multi-plane VRAM accounting:** Always use `TensorView::total_nbytes()` or `weight_plane_*_span()` (never raw `tv.nbytes`) across `src/runtime/scheduler/scheduler*.cpp`, `src/backend/metal/backend_metal.mm`, `src/backend/hip/backend_hip.cpp`, and `src/fit/`.
+5. **Compose shared container plumbing & keep loaders isolated:** Reuse `SafetensorsHfArchive` (`src/formats/safetensors_hf.{h,cpp}`) for new safetensors-backed formats and wire detection strictly in `open_model_store()` (`src/formats/model_store.cpp`); never couple `gguf.*`, `safetensors_hf.*`, or `*_safetensors.*` to other format loaders.
+6. **Modular per-format GPU kernels, shared primitives & device tables:** Put format kernels in `kernels/{metal,metal4,hip}/quant/` (`#include`d in the umbrella TU and listed in `CINDER_*_KERNEL_SRCS` in `cmake/CinderKernels.cmake`), never cross-include `quant_*` kernel files or duplicate shared primitives (or inline raw `__shfl*` in `quant_*.hip`), and keep format-owned shared LUTs/codebooks inside each handler's opaque `state`.
+7. **Mechanical guard:** Run `make check-format-seams` (also enforced automatically inside `make test-asan`). Read `docs/adr/0002-weight-format-encapsulation-contract.md` before editing format or backend upload code.
 
 ## Git, Parallel Development & PR Review Strategy
 

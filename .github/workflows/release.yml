@@ -136,6 +136,18 @@ jobs:
           echo "MACRDNA_HOME=$HOME/.local/macrdna" >> "$GITHUB_ENV"
           "$HOME/.local/bin/macrdna" version
 
+      - name: Ensure CMake and Ninja
+        run: |
+          set -euo pipefail
+          pkgs=()
+          command -v cmake >/dev/null 2>&1 || pkgs+=(cmake)
+          command -v ninja >/dev/null 2>&1 || pkgs+=(ninja)
+          if [[ ${#pkgs[@]} -gt 0 ]]; then
+            brew install "${pkgs[@]}"
+          fi
+          cmake --version
+          ninja --version
+
       - name: Install optional HIP kernel compiler dependencies
         if: steps.meta.outputs.include_hip == 'true'
         run: brew install llvm@22 lld@22
