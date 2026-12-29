@@ -96,8 +96,29 @@ INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)#\s]+)")
 
 
+def _is_char_literal_start(src: str, i: int) -> bool:
+    """Distinguish C/C++ char literals ('a', u'a', u8'a') from C++14 digit separators (1'000)."""
+    if i == 0:
+        return True
+    prev = src[i - 1]
+    if not (prev.isalnum() or prev == "_"):
+        return True
+    if prev in ("u", "U", "L") and (
+        i < 2 or not (src[i - 2].isalnum() or src[i - 2] == "_")
+    ):
+        return True
+    if (
+        i >= 2
+        and src[i - 2 : i] == "u8"
+        and (i < 3 or not (src[i - 3].isalnum() or src[i - 3] == "_"))
+    ):
+        return True
+    return False
+
+
 def strip_comments_and_raw_strings(src: str) -> str:
-    """Strip C/C++ // comments, /* ... */ block comments, and raw string literals."""
+    """Strip C/C++ // comments, /* ... */ block comments, and raw string literals,
+    while preserving normal double- and single-quoted literals verbatim."""
     out: list[str] = []
     i = 0
     n = len(src)
@@ -116,6 +137,21 @@ def strip_comments_and_raw_strings(src: str) -> str:
                     out.append("\n" * chunk.count("\n"))
                     i = n if end_pos == -1 else end_pos + len(end_marker)
                     continue
+        if ch == '"' or (ch == "'" and _is_char_literal_start(src, i)):
+            quote = ch
+            out.append(quote)
+            i += 1
+            while i < n:
+                c = src[i]
+                if c == "\\" and i + 1 < n:
+                    out.append(src[i : i + 2])
+                    i += 2
+                    continue
+                out.append(c)
+                i += 1
+                if c == quote or c == "\n":
+                    break
+            continue
         if ch == "/" and i + 1 < n and src[i + 1] == "/":
             nl = src.find("\n", i + 2)
             if nl == -1:
@@ -170,7 +206,7 @@ def _load_budget(
         return None
     try:
         data = json.loads(budget_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         errors.append(f"invalid tools/loc_budget.json: {exc}")
         return None
     if not isinstance(data, dict):
@@ -307,6 +343,20 @@ def check_src_dag_and_zero_gpu(repo_root: pathlib.Path, errors: list[str]) -> No
                 f"{rel_repo}: undeclared src/{subsys}/ subsystem (not in ADR 0006 DAG)"
             )
             continue
+        if subsys in ("backend", "modalities"):
+            valid_families = (
+                BACKEND_FAMILIES if subsys == "backend" else MODALITY_FAMILIES
+            )
+            if len(rel.parts) < 3:
+                errors.append(
+                    f"{rel_repo}: stray source file directly under src/{subsys}/ (assign to a subpackage)"
+                )
+                continue
+            if rel.parts[1] not in valid_families:
+                errors.append(
+                    f"{rel_repo}: undeclared src/{subsys}/{rel.parts[1]}/ subpackage (not in ADR 0006)"
+                )
+                continue
 
         if subsys in ZERO_GPU_SUBSYSTEMS and p.suffix in OBJC_EXTS:
             errors.append(
@@ -322,12 +372,10 @@ def check_src_dag_and_zero_gpu(repo_root: pathlib.Path, errors: list[str]) -> No
                 errors.append(f"{rel_repo}: zero-GPU violation uses @import {mod}")
 
         src_posix = pathlib.PurePosixPath(rel.as_posix())
-        for kind, inc in INCLUDE_RE.findall(cleaned):
+        for _kind, inc in INCLUDE_RE.findall(cleaned):
             norm_inc = inc.strip()
             parts = pathlib.PurePosixPath(norm_inc).parts
-            if kind == '"' and (
-                ".." in parts or norm_inc.startswith("./") or norm_inc == "."
-            ):
+            if ".." in parts or norm_inc.startswith("./") or norm_inc == ".":
                 errors.append(
                     f"{rel_repo}: relative include {inc!r} forbidden under src/ (use src/-qualified path)"
                 )

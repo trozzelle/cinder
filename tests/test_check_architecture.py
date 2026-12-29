@@ -122,10 +122,15 @@ class CheckArchitectureTest(unittest.TestCase):
             self.assertEqual(gen.returncode, 0, gen.stderr)
             self.assertEqual(run_checker(repo, "--check-budget-tight").returncode, 0)
 
-            # Malformed JSON returns exit 1 cleanly
+            # Malformed JSON and invalid UTF-8 bytes return exit 1 cleanly
             (repo / "tools" / "loc_budget.json").write_text(
                 "{bad json", encoding="utf-8"
             )
+            res = run_checker(repo)
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("invalid tools/loc_budget.json", res.stderr)
+
+            (repo / "tools" / "loc_budget.json").write_bytes(b"\xff\xfe\x00")
             res = run_checker(repo)
             self.assertEqual(res.returncode, 1)
             self.assertIn("invalid tools/loc_budget.json", res.stderr)
@@ -146,9 +151,14 @@ class CheckArchitectureTest(unittest.TestCase):
             )
             (repo / "src" / "formats" / "bad.cpp").write_text(
                 '#include "runtime/sched.h"\n'
-                "#include <runtime/sched.h>\n"
                 '#include "../runtime/sched.h"\n'
                 '#include "./local.h"\n',
+                encoding="utf-8",
+            )
+            (repo / "src" / "formats" / "bad_angle.cpp").write_text(
+                "#include <runtime/sched.h>\n"
+                "#include <formats/../runtime/sched.h>\n"
+                "#include <../runtime/sched.h>\n",
                 encoding="utf-8",
             )
             (repo / "src" / "stray.cpp").write_text("int x = 0;\n", encoding="utf-8")
@@ -159,8 +169,10 @@ class CheckArchitectureTest(unittest.TestCase):
 
             res = run_checker(repo)
             self.assertNotEqual(res.returncode, 0)
-            self.assertIn("layer violation", res.stderr)
+            self.assertIn("bad.cpp: layer violation", res.stderr)
+            self.assertIn("bad_angle.cpp: layer violation", res.stderr)
             self.assertIn("relative include '../runtime/sched.h'", res.stderr)
+            self.assertIn("relative include 'formats/../runtime/sched.h'", res.stderr)
             self.assertIn("relative include './local.h'", res.stderr)
             self.assertIn("stray source file directly under src/", res.stderr)
             self.assertIn("undeclared src/misc/ subsystem", res.stderr)
@@ -192,12 +204,27 @@ class CheckArchitectureTest(unittest.TestCase):
             (repo / "src" / "modalities" / "vision" / "bad.cpp").write_text(
                 '#include "modalities/tts/internal/priv.h"\n', encoding="utf-8"
             )
+            (repo / "src" / "backend" / "stray.cpp").write_text(
+                "int x = 0;\n", encoding="utf-8"
+            )
+            (repo / "src" / "backend" / "unknown").mkdir()
+            (repo / "src" / "backend" / "unknown" / "u.cpp").write_text(
+                "int y = 0;\n", encoding="utf-8"
+            )
+            (repo / "src" / "modalities" / "stray.cpp").write_text(
+                "int z = 0;\n", encoding="utf-8"
+            )
             res = run_checker(repo)
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("base/internal/secret.h", res.stderr)
             self.assertIn("backend/common cannot include backend/metal", res.stderr)
             self.assertIn("backend/metal/internal/impl.h", res.stderr)
             self.assertIn("modalities/tts/internal/priv.h", res.stderr)
+            self.assertIn("stray source file directly under src/backend/", res.stderr)
+            self.assertIn("undeclared src/backend/unknown/ subpackage", res.stderr)
+            self.assertIn(
+                "stray source file directly under src/modalities/", res.stderr
+            )
 
     def test_zero_gpu_includes_objc_cli_and_comment_stripping(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -210,9 +237,12 @@ class CheckArchitectureTest(unittest.TestCase):
             )
             self.assertEqual(run_checker(repo).returncode, 0)
 
-            # Inline comment followed by real include IS caught; cli -> backend, .mm, and @import caught
+            # String literal containing "/*" and C++14 digit separator must NOT blind later includes
             (repo / "src" / "base" / "gpu.cpp").write_text(
-                "/* c */ #include <Metal/Metal.h>\n@import Metal;\n", encoding="utf-8"
+                'const char* mime = "audio/* MIME type";\n'
+                "int n = 1'000'000;\n"
+                "/* c */ #include <Metal/Metal.h>\n@import Metal;\n",
+                encoding="utf-8",
             )
             (repo / "src" / "cli" / "bad.cpp").write_text(
                 '#include "backend/common/backend.h"\n', encoding="utf-8"
