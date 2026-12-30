@@ -243,7 +243,6 @@
     "tests/server/test_engine_lora_serve.cpp": 1135,
     "tests/server/test_engine_ollama.cpp": 1521,
     "tests/server/test_engine_rerank.cpp": 1298,
-    "tests/server/test_engine_serve.cpp": 9698,
     "tests/server/test_engine_server_logging.cpp": 832,
     "tests/server/test_engine_ws1c_server.cpp": 1031,
     "tests/server/test_engine_ws1f_server.cpp": 1401,
