@@ -1,6 +1,14 @@
 # AGENTS.md — Test Suites & Verification (`tests/`)
 
-All C++20/Objective-C++ unit, integration, mock-driver, Metal 4, fuzz, and architecture-guard tests are registered in `tests/CMakeLists.txt` and executed via CTest presets (`CMakePresets.json`).
+All C++20/Objective-C++ unit, integration, mock-driver, Metal 4, fuzz, and architecture-guard tests are organized in a mirrored tree under `tests/`, registered in `tests/CMakeLists.txt`, and executed via CTest presets (`CMakePresets.json`).
+
+## Directory Layout (ADR 0006)
+
+- `tests/harness/` — Shared synthetic model builders (`mini_gguf.h`, `test_fixtures.h`, `inkling2_synth.h`, `scripted_qwen3_synth.h`, `fitq_test_helpers.h`) and mock HIP/CUDA driver libraries (`mock_hip.{h,c}`, `mock_cuda.h`, `test_mock_cuda.cpp`); included as `#include "harness/<file>.h"`.
+- `tests/unit/{base,quant,formats,text,fit,tools}/` — Zero-GPU unit tests mirroring `src/` L0–L3 plus Python tool tests.
+- `tests/backend/{cpu,metal,hip,contracts}/` — Backend suites and byte-exact kernel contract gates.
+- `tests/runtime/`, `tests/modalities/{vision,audio,stt,tts,inkling2}/`, `tests/server/`, `tests/scope/`, `tests/cli/` — Subsystem integration suites.
+- `tests/fuzz/` — Zero-GPU libFuzzer harnesses (L0–L3/CLI only).
 
 ## CTest Labels & Hardware Routing
 
@@ -12,7 +20,7 @@ All C++20/Objective-C++ unit, integration, mock-driver, Metal 4, fuzz, and archi
 | `metal_extra` (`test_engine_{mlx,batch}_metal`) | Apple Silicon Metal 4 | `macrdna gpu run --device metal -- ctest --test-dir build/cmake-release -L metal_extra --output-on-failure` |
 | `hip` (`test_engine_*_hip`) | Attached R9700 (`gfx1201`) | `macrdna gpu run --device r9700 -- ctest --test-dir build/cmake-release -L hip --output-on-failure` |
 | `fuzz` (`ctest --preset fuzz`) | None (Linux/macOS zero-GPU) | `make fuzz FUZZ_SECONDS=10` |
-| `kernel_gate` | Apple Silicon Metal 4 | `macrdna gpu run --device metal -- make exact-gate` |
+| `kernel_gate` / `contract` | Apple Silicon Metal 4 | `macrdna gpu run --device metal -- make exact-gate` |
 
 ## Discipline & Constraints
 

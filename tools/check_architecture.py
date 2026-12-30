@@ -522,7 +522,7 @@ def main() -> int:
     ap.add_argument(
         "--self-test",
         action="store_true",
-        help="Run tests/test_check_architecture.py first",
+        help="Run tests/unit/tools/test_check_architecture.py first",
     )
     args = ap.parse_args()
 
@@ -537,12 +537,19 @@ def main() -> int:
         return 0
 
     if args.self_test:
-        test_file = repo_root / "tests" / "test_check_architecture.py"
+        test_file = (
+            repo_root / "tests" / "unit" / "tools" / "test_check_architecture.py"
+        )
         if not test_file.is_file():
             print(f"error: missing self-test file {test_file}", file=sys.stderr)
             return 1
         res = subprocess.run(
-            [sys.executable, "-m", "unittest", "tests/test_check_architecture.py"],
+            [
+                sys.executable,
+                "-m",
+                "unittest",
+                "tests/unit/tools/test_check_architecture.py",
+            ],
             cwd=repo_root,
             check=False,
         )
