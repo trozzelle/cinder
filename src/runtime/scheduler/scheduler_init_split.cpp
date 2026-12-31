@@ -1,10 +1,10 @@
 #include "runtime/scheduler/internal/scheduler_impl.h"
-#include "core/moe_grouping.h"
 
 #include <macrdna/metal.h>
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <string>

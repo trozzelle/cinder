@@ -6,7 +6,6 @@
 #define CINDER_RUNTIME_SCHEDULER_INTERNAL_SCHEDULER_IMPL_H
 
 #include "backend/common/backend.h"
-#include "backend/common/backend_capabilities.h"
 #include "core/engine_config.h"
 #include "core/engine_options.h"
 #include "core/model_config.h"
@@ -14,6 +13,7 @@
 #include "formats/model_store.h"
 #include "fit/model_fit.h"
 #include "runtime/cache/prefix_cache.h"
+#include "runtime/cache/prefix_disk_store.h"
 #include "runtime/scheduler/scheduler.h"
 #include "runtime/scheduler/scheduler_topology.h"
 #include "runtime/spec/draft_hybrid.h"

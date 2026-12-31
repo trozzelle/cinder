@@ -1,6 +1,7 @@
 #include "runtime/scheduler/internal/scheduler_impl.h"
 #include "runtime/cache/kv_swap_store.h"
 #include "runtime/session/scope_lens_exec.h"
+#include "scope/store/scope_lens.h"
 #include "text/reasoning_parser.h"
 
 #include <algorithm>

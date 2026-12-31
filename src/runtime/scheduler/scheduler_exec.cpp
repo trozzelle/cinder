@@ -2,6 +2,7 @@
 #include "backend/hip/hip_runtime.h"
 #include "backend/metal/metal_runtime.h"
 #include "runtime/cache/prefix_cache.h"
+#include "runtime/cache/prefix_disk_store.h"
 
 #include <algorithm>
 #include <atomic>

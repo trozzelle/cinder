@@ -1,4 +1,6 @@
 #include "runtime/scheduler/internal/scheduler_impl.h"
+#include "modalities/vision/vision_preprocess.h"
+#include "runtime/cache/prefix_disk_store.h"
 
 #include <algorithm>
 #include <array>

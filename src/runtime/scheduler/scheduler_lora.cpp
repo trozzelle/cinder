@@ -1,9 +1,11 @@
 #include "runtime/scheduler/internal/scheduler_impl.h"
 #include "formats/lora.h"
+#include "runtime/cache/prefix_disk_store.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <cmath>
 #include <cstddef>

@@ -1,7 +1,8 @@
 #include "runtime/scheduler/internal/scheduler_impl.h"
 #include "core/mla_model.h"
+#include "core/rope_math.h"
 #include "fit/model_memory_geometry.h"
-#include "quant/quant_format.h"
+#include "runtime/cache/prefix_disk_store.h"
 
 #include <algorithm>
 #include <cstddef>
