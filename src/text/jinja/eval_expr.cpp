@@ -4,8 +4,10 @@
 #include "text/jinja/internal/jinja_runtime.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 
 namespace cinder::jinja_internal

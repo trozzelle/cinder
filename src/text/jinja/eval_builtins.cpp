@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cerrno>
 #include <ctime>
+#include <limits>
 
 namespace cinder::jinja_internal
 {
