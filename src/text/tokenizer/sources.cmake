@@ -1,0 +1,12 @@
+set(CINDER_TOKENIZER_SRCS
+  "${CMAKE_SOURCE_DIR}/src/text/tokenizer/bpe.cpp"
+  "${CMAKE_SOURCE_DIR}/src/text/tokenizer/byte_map_and_pretok.cpp"
+  "${CMAKE_SOURCE_DIR}/src/text/tokenizer/chat_template_builtin.cpp"
+  "${CMAKE_SOURCE_DIR}/src/text/tokenizer/chat_template_helpers.cpp"
+  "${CMAKE_SOURCE_DIR}/src/text/tokenizer/chat_template_jinja.cpp"
+  "${CMAKE_SOURCE_DIR}/src/text/tokenizer/multimodal.cpp"
+  "${CMAKE_SOURCE_DIR}/src/text/tokenizer/tokenizer_api.cpp"
+  "${CMAKE_SOURCE_DIR}/src/text/tokenizer/vocab_load_gguf.cpp"
+  "${CMAKE_SOURCE_DIR}/src/text/tokenizer/vocab_load_hf.cpp"
+  "${CMAKE_SOURCE_DIR}/src/text/tokenizer/wordpiece.cpp"
+)

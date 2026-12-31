@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import fnmatch
 import pathlib
+import posixpath
 import re
 import sys
 import tempfile
@@ -52,7 +53,6 @@ NON_GGUF_ENUM_NAME_RE = re.compile(
 WEIGHT_FORMAT_ALLOWLIST_PATTERNS = (
     "model_config.h",
     "gguf.h",
-    "gguf.cpp",
     "ggml_dequant.h",
     "ggml_dequant.cpp",
     "fitq_store.h",
@@ -275,7 +275,16 @@ def is_weight_format_allowed(relpath: str) -> bool:
     parts = pathlib.PurePosixPath(relpath).parts
     if len(parts) == 3 and parts[0] == "src" and parts[1] in ("core", "quant", "formats", "fit"):
         base = parts[2]
-    elif (
+        return any(fnmatch.fnmatchcase(base, pat) for pat in WEIGHT_FORMAT_ALLOWLIST_PATTERNS)
+    if (
+        parts[:3] == ("src", "formats", "gguf")
+        and (
+            (len(parts) == 4 and parts[3].endswith(".cpp"))
+            or (len(parts) == 5 and parts[3] == "internal" and parts[4].endswith(".h"))
+        )
+    ):
+        return True
+    if (
         len(parts) == 5
         and parts[0] == "src"
         and parts[1] == "backend"
@@ -283,9 +292,65 @@ def is_weight_format_allowed(relpath: str) -> bool:
         and parts[3] == "quant"
     ):
         base = parts[4]
-    else:
-        return False
-    return any(fnmatch.fnmatchcase(base, pat) for pat in WEIGHT_FORMAT_ALLOWLIST_PATTERNS)
+        return any(fnmatch.fnmatchcase(base, pat) for pat in WEIGHT_FORMAT_ALLOWLIST_PATTERNS)
+    return False
+
+
+def check_loader_internal_header_isolation(root: pathlib.Path) -> list[str]:
+    """Rule 4 incoming boundary check: block cross-module includes of
+    src/formats/{gguf,hf_config}/** headers from outside their owning directories."""
+    errs: list[str] = []
+    source_exts = {".h", ".hpp", ".c", ".cc", ".cpp", ".m", ".mm"}
+    dir_boundaries = (
+        ("src/formats/gguf/", ["formats/gguf/*", "gguf/internal/*", "gguf_internal.h"]),
+        (
+            "src/formats/hf_config/",
+            ["formats/hf_config/*", "hf_config/internal/*", "hf_config_internal.h"],
+        ),
+    )
+    for top in ("src", "apps"):
+        tpath = root / top
+        if not tpath.is_dir():
+            continue
+        for path in sorted(p for p in tpath.rglob("*") if p.is_file() and p.suffix in source_exts):
+            rel = path.relative_to(root).as_posix()
+            forbidden: list[str] = []
+            for own_prefix, patterns in dir_boundaries:
+                if not rel.startswith(own_prefix):
+                    forbidden.extend(patterns)
+            if forbidden:
+                errs.extend(
+                    check_forbidden_includes(
+                        rel, path.read_text(encoding="utf-8"), forbidden, set()
+                    )
+                )
+    return errs
+
+
+def check_loader_dir_isolation(root: pathlib.Path) -> list[str]:
+    """Rule 4 directory checks for split src/formats/gguf/** and src/formats/hf_config/**."""
+    errs: list[str] = []
+    dir_rules = (
+        ("src/formats/gguf", ["safetensors_hf.h", "*_safetensors.h", "fitq_store.h"]),
+        ("src/formats/hf_config", ["gguf.h", "safetensors_hf.h", "*_safetensors.h", "fitq_store.h"]),
+    )
+    for rel_dir, forbidden in dir_rules:
+        dpath = root / rel_dir
+        if not dpath.is_dir():
+            errs.append(f"missing expected directory: {rel_dir}")
+            continue
+        files = sorted(
+            p for p in dpath.rglob("*") if p.is_file() and p.suffix in (".h", ".cpp")
+        )
+        if not any(p.suffix == ".cpp" for p in files):
+            errs.append(f"{rel_dir}: expected at least one .cpp file")
+        for path in files:
+            rel = path.relative_to(root).as_posix()
+            errs.extend(
+                check_forbidden_includes(rel, path.read_text(encoding="utf-8"), forbidden, set())
+            )
+    errs.extend(check_loader_internal_header_isolation(root))
+    return errs
 
 
 def check_scheduler_total_nbytes(relpath: str, src: str) -> list[str]:
@@ -309,11 +374,20 @@ def check_forbidden_includes(
         if not m:
             continue
         hdr = m.group(1).strip()
-        base = pathlib.PurePosixPath(hdr).name
+        hdr_norm = posixpath.normpath(hdr.replace("\\", "/"))
+        if hdr_norm.startswith("./"):
+            hdr_norm = hdr_norm[2:]
+        base = pathlib.PurePosixPath(hdr_norm).name
         if base in allowed:
             continue
         for bad in forbidden:
-            if fnmatch.fnmatchcase(base, bad):
+            if "/" in bad:
+                matched = fnmatch.fnmatchcase(hdr_norm, bad) or fnmatch.fnmatchcase(
+                    hdr_norm, "*/" + bad
+                )
+            else:
+                matched = fnmatch.fnmatchcase(base, bad)
+            if matched:
                 errs.append(f'{relpath}:{ln}: forbidden cross-module include "{hdr}"')
                 break
     return errs
@@ -804,9 +878,7 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
     # 4. Format loader header isolation (covers gguf, hf_config, fitq_store, safetensors_hf, and all *_safetensors.{h,cpp}).
     fixed_include_rules = {
         "src/formats/gguf.h": (["safetensors_hf.h", "*_safetensors.h", "fitq_store.h"], set()),
-        "src/formats/gguf.cpp": (["safetensors_hf.h", "*_safetensors.h", "fitq_store.h"], set()),
         "src/formats/hf_config.h": (["gguf.h", "safetensors_hf.h", "*_safetensors.h", "fitq_store.h"], set()),
-        "src/formats/hf_config.cpp": (["gguf.h", "safetensors_hf.h", "*_safetensors.h", "fitq_store.h"], set()),
         "src/formats/safetensors_hf.h": (["gguf.h", "*_safetensors.h", "fitq_store.h"], set()),
         "src/formats/safetensors_hf.cpp": (["gguf.h", "*_safetensors.h", "fitq_store.h"], set()),
     }
@@ -814,6 +886,7 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
         src = read_rel(rel)
         if src:
             errors.extend(check_forbidden_includes(rel, src, forbidden, allow))
+    errors.extend(check_loader_dir_isolation(root))
 
     for rel in ("src/formats/fitq_store.h", "src/formats/fitq_store.cpp"):
         p = root / rel
@@ -930,6 +1003,10 @@ def run_self_tests() -> None:
     assert is_weight_format_allowed("src/quant/quant_format.cpp")
     assert is_weight_format_allowed("src/quant/quant_exl3.cpp")
     assert is_weight_format_allowed("src/fit/quant_isq.cpp")
+    assert is_weight_format_allowed("src/formats/gguf.h")
+    assert is_weight_format_allowed("src/formats/gguf/shards.cpp")
+    assert is_weight_format_allowed("src/formats/gguf/internal/gguf_internal.h")
+    assert not is_weight_format_allowed("src/formats/gguf/sub/extra.cpp")
     assert is_weight_format_allowed("src/formats/fitq_store.cpp")
     assert is_weight_format_allowed("src/formats/exl3_safetensors.cpp")
     assert is_weight_format_allowed("src/backend/metal/quant/metal_quant_ops.mm")
@@ -937,7 +1014,9 @@ def run_self_tests() -> None:
     assert is_weight_format_allowed("src/backend/hip/quant/hip_quant_ops.cpp")
     assert is_weight_format_allowed("src/backend/hip/quant/hip_quant_fp4.cpp")
     assert not is_weight_format_allowed("src/formats/model_store.cpp")
-    assert not is_weight_format_allowed("src/formats/hf_config.cpp")
+    assert not is_weight_format_allowed("src/formats/hf_config.h")
+    assert not is_weight_format_allowed("src/formats/hf_config/model_config_parse_core.cpp")
+    assert not is_weight_format_allowed("src/formats/hf_config/internal/hf_config_internal.h")
     assert not is_weight_format_allowed("src/base/json.cpp")
     assert not is_weight_format_allowed("src/backend/metal/backend_metal.mm")
     assert not is_weight_format_allowed("src/backend/hip/backend_hip.cpp")
@@ -1042,9 +1121,62 @@ def run_self_tests() -> None:
     assert len(check_no_raw_hip_shuffles("quant_exl3.hip", "v = __shfl_sync(0xffffffffu, v, 0, 32);\n")) == 1
     assert len(check_no_raw_hip_shuffles("quant_exl3.hip", "v = __shfl_up(v, 1, 32);\nv = __shfl_up_sync(0xffffffffu, v, 1, 32);\n")) == 2
 
+    # 4b. Directory-level loader isolation under src/formats/{gguf,hf_config}/ (positive + negative).
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        good_dirs = {
+            "src/formats/gguf/internal/gguf_internal.h": '#include "formats/gguf.h"\n',
+            "src/formats/gguf/reader.cpp": '#include "formats/gguf/internal/gguf_internal.h"\n',
+            "src/formats/hf_config/internal/hf_config_internal.h": '#include "formats/hf_config.h"\n',
+            "src/formats/hf_config/arch.cpp": '#include "formats/hf_config/internal/hf_config_internal.h"\n',
+        }
+        _write_tree(root, good_dirs)
+        assert check_loader_dir_isolation(root) == []
+
+        bad_gguf = root / "src/formats/gguf/bad.cpp"
+        bad_gguf.write_text('#include "formats/safetensors_hf.h"\n', encoding="utf-8")
+        errs = check_loader_dir_isolation(root)
+        assert len(errs) == 1 and "bad.cpp" in errs[0], errs
+        bad_gguf.unlink()
+
+        bad_gguf_hdr = root / "src/formats/gguf/internal/bad_hdr.h"
+        bad_gguf_hdr.write_text('#include "formats/exl3_safetensors.h"\n', encoding="utf-8")
+        errs = check_loader_dir_isolation(root)
+        assert len(errs) == 1 and "bad_hdr.h" in errs[0], errs
+        bad_gguf_hdr.unlink()
+
+        bad_hf = root / "src/formats/hf_config/bad_hf.cpp"
+        bad_hf.write_text('#include "formats/gguf.h"\n#include "formats/fitq_store.h"\n', encoding="utf-8")
+        errs = check_loader_dir_isolation(root)
+        assert len(errs) == 2 and all("bad_hf.cpp" in e for e in errs), errs
+        bad_hf.unlink()
+
+        bad_hf_hdr = root / "src/formats/hf_config/internal/bad_hf_hdr.h"
+        bad_hf_hdr.write_text('#include "formats/mlx_safetensors.h"\n', encoding="utf-8")
+        errs = check_loader_dir_isolation(root)
+        assert len(errs) == 1 and "bad_hf_hdr.h" in errs[0], errs
+        bad_hf_hdr.unlink()
+
+        # Incoming internal-header boundary checks across src/ and apps/.
+        for bad_rel, inc_line in (
+            ("src/formats/hf_config/bad_in.cpp", '#include "formats/gguf/internal/gguf_internal.h"\n'),
+            ("src/formats/safetensors_hf.cpp", '#include "formats/gguf/internal/gguf_internal.h"\n'),
+            ("src/formats/gguf.h", '#include "formats/gguf/internal/gguf_internal.h"\n'),
+            ("src/formats/gguf/bad_in.cpp", '#include "formats/hf_config/internal/hf_config_internal.h"\n'),
+            ("src/formats/model_store.cpp", '#include "formats/hf_config/internal/hf_config_internal.h"\n'),
+            ("src/formats/hf_config/bad_rel.cpp", '#include "../gguf/internal/other.h"\n'),
+            ("apps/cinder/bad_app.cpp", '#include "formats/gguf/internal/gguf_internal.h"\n'),
+        ):
+            bad_path = root / bad_rel
+            bad_path.parent.mkdir(parents=True, exist_ok=True)
+            bad_path.write_text(inc_line, encoding="utf-8")
+            errs = check_loader_dir_isolation(root)
+            assert len(errs) == 1 and bad_rel in errs[0], (bad_rel, errs)
+            bad_path.unlink()
+
     # 6. Metal 4 companion seam + shared matrix-core primitive owners (temp-tree fixtures).
     assert check_forbidden_includes(
-        "engine/hf_config.cpp",
+        "src/formats/hf_config/model_config_parse_core.cpp",
         '#include "fitq_store.h"\n#include "safetensors_hf.h"\n',
         ["gguf.h", "safetensors_hf.h", "*_safetensors.h", "fitq_store.h"],
         set(),

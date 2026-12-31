@@ -65,28 +65,34 @@ add_library(cinder_quant STATIC
 target_link_libraries(cinder_quant PUBLIC cinder_core)
 
 # L2F: src/formats
+include(src/formats/gguf/sources.cmake)
+include(src/formats/hf_config/sources.cmake)
 add_library(cinder_formats STATIC
   src/formats/awq_gptq_safetensors.cpp src/formats/compressed_tensors_safetensors.cpp
   src/formats/dflash2_model.cpp src/formats/eagle3_model.cpp src/formats/encoder_model.cpp
   src/formats/exl3_safetensors.cpp src/formats/fitq_store.cpp src/formats/fp4_safetensors.cpp
-  src/formats/fp8_safetensors.cpp src/formats/gguf.cpp src/formats/gguf_writer.cpp
-  src/formats/hf_config.cpp src/formats/lora.cpp src/formats/mlx_safetensors.cpp
+  src/formats/fp8_safetensors.cpp src/formats/gguf_writer.cpp
+  src/formats/lora.cpp src/formats/mlx_safetensors.cpp
   src/formats/model_store.cpp src/formats/model_weight_manifest.cpp
   src/formats/safetensors_hf.cpp src/formats/weight_materializer.cpp
+  ${CINDER_GGUF_SRCS}
+  ${CINDER_HF_CONFIG_SRCS}
 )
 target_link_libraries(cinder_formats PUBLIC cinder_quant)
 
 # L2T: src/text
 include(src/text/grammar/sources.cmake)
 include(src/text/jinja/sources.cmake)
+include(src/text/tokenizer/sources.cmake)
 add_library(cinder_text STATIC
   src/text/encoder_tokenizer.cpp
   ${CINDER_GRAMMAR_SRCS}
   src/text/grammar_gbnf.cpp
   ${CINDER_JINJA_SRCS}
   src/text/prediction_cursor.cpp src/text/sampling.cpp
-  src/text/thinking_budget.cpp src/text/tokenizer.cpp src/text/tool_call.cpp
-  src/text/tool_call_grammar.cpp
+  src/text/thinking_budget.cpp
+  ${CINDER_TOKENIZER_SRCS}
+  src/text/tool_call.cpp src/text/tool_call_grammar.cpp
 )
 target_link_libraries(cinder_text PUBLIC cinder_formats)
 

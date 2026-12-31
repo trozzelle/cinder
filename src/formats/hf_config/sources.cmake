@@ -1,0 +1,15 @@
+set(CINDER_HF_CONFIG_SRCS
+  "${CMAKE_SOURCE_DIR}/src/formats/hf_config/audio_tts_tensor_map.cpp"
+  "${CMAKE_SOURCE_DIR}/src/formats/hf_config/common_utils.cpp"
+  "${CMAKE_SOURCE_DIR}/src/formats/hf_config/llm_tensor_map_core.cpp"
+  "${CMAKE_SOURCE_DIR}/src/formats/hf_config/llm_tensor_map_hybrid.cpp"
+  "${CMAKE_SOURCE_DIR}/src/formats/hf_config/llm_tensor_map_moe.cpp"
+  "${CMAKE_SOURCE_DIR}/src/formats/hf_config/model_config_parse_arch.cpp"
+  "${CMAKE_SOURCE_DIR}/src/formats/hf_config/model_config_parse_core.cpp"
+  "${CMAKE_SOURCE_DIR}/src/formats/hf_config/model_config_parse_gemma.cpp"
+  "${CMAKE_SOURCE_DIR}/src/formats/hf_config/model_config_parse_hybrid.cpp"
+  "${CMAKE_SOURCE_DIR}/src/formats/hf_config/model_config_parse_swa_rope.cpp"
+  "${CMAKE_SOURCE_DIR}/src/formats/hf_config/sidecars_and_reconcile.cpp"
+  "${CMAKE_SOURCE_DIR}/src/formats/hf_config/vision_config_parse.cpp"
+  "${CMAKE_SOURCE_DIR}/src/formats/hf_config/vision_tensor_map.cpp"
+)
