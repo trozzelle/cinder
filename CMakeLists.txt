@@ -116,8 +116,9 @@ add_library(cinder_backend_common STATIC
 )
 target_link_libraries(cinder_backend_common PUBLIC cinder_fit macrdna::metal)
 
+include(src/backend/cpu/sources.cmake)
 add_library(cinder_backend_cpu STATIC
-  src/backend/cpu/backend_cpu.cpp
+  ${CINDER_BACKEND_CPU_SRCS}
 )
 target_link_libraries(cinder_backend_cpu PUBLIC cinder_backend_common)
 if(APPLE)
