@@ -376,6 +376,22 @@ def check_scheduler_dir_total_nbytes(root: pathlib.Path) -> list[str]:
     return errs
 
 
+def check_metal_dir_total_nbytes(root: pathlib.Path) -> list[str]:
+    errs: list[str] = []
+    metal_dir = root / "src/backend/metal"
+    if not metal_dir.is_dir():
+        return errs
+    for path in sorted(metal_dir.rglob("*")):
+        if path.is_file() and path.suffix in (".h", ".mm", ".cpp"):
+            rel = path.relative_to(root).as_posix()
+            if rel.startswith("src/backend/metal/quant/"):
+                continue
+            errs.extend(
+                check_scheduler_total_nbytes(rel, path.read_text(encoding="utf-8"))
+            )
+    return errs
+
+
 def check_forbidden_includes(
     relpath: str, src: str, forbidden: list[str], allow: set[str] | None = None
 ) -> list[str]:
@@ -986,8 +1002,8 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
 
     # 3. Multi-plane VRAM/upload accounting must use TensorView::total_nbytes() / weight_plane_*_span().
     errors.extend(check_scheduler_dir_total_nbytes(root))
+    errors.extend(check_metal_dir_total_nbytes(root))
     for rel in (
-        "src/backend/metal/backend_metal.mm",
         "src/backend/hip/backend_hip.cpp",
         "src/fit/model_fit.cpp",
         "src/fit/model_memory_geometry.cpp",
@@ -1181,6 +1197,22 @@ def run_self_tests() -> None:
         bad_split.write_text("size_t z = tv.nbytes;\n", encoding="utf-8")
         errs = check_scheduler_dir_total_nbytes(sched_root)
         assert len(errs) == 1 and "scheduler_split_foo.cpp" in errs[0], errs
+
+    with tempfile.TemporaryDirectory() as td:
+        metal_root = pathlib.Path(td)
+        _write_tree(
+            metal_root,
+            {
+                "src/backend/metal/backend_metal.mm": "size_t x = tv.total_nbytes();\n",
+                "src/backend/metal/internal/metal_backend_impl.h": "size_t y = tv.total_nbytes();\n",
+                "src/backend/metal/quant/metal_quant_ops.mm": "size_t q = sp.nbytes;\n",
+            },
+        )
+        assert check_metal_dir_total_nbytes(metal_root) == []
+        bad_metal_split = metal_root / "src/backend/metal/metal_split_foo.mm"
+        bad_metal_split.write_text("size_t z = tv.nbytes;\n", encoding="utf-8")
+        errs = check_metal_dir_total_nbytes(metal_root)
+        assert len(errs) == 1 and "metal_split_foo.mm" in errs[0], errs
 
     # 4. Cross-loader & cross-kernel include check (quotes, angle brackets, relative paths, own header allowlist).
     assert check_forbidden_includes("mlx_safetensors.cpp", '#include "mlx_safetensors.h"\n// #include <gguf.h>\n', ["gguf.h", "*_safetensors.h"], {"mlx_safetensors.h"}) == []
