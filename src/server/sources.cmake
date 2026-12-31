@@ -1,0 +1,20 @@
+set(CINDER_SERVER_SPLIT_SRCS
+  src/server/server.cpp
+  src/server/server_adapters_anthropic.cpp
+  src/server/server_adapters_ollama.cpp
+  src/server/server_adapters_ollama_models.cpp
+  src/server/server_adapters_responses.cpp
+  src/server/server_admin_routes.cpp
+  src/server/server_audio_tts_dispatch.cpp
+  src/server/server_chat.cpp
+  src/server/server_completions.cpp
+  src/server/server_embeddings_rerank.cpp
+  src/server/server_engine_lifecycle.cpp
+  src/server/server_http_loop.cpp
+  src/server/server_intake.cpp
+  src/server/server_job_dispatch.cpp
+  src/server/server_logging_and_sse.cpp
+  src/server/server_lora_routes.cpp
+  src/server/server_telemetry_routes.cpp
+  src/server/server_worker.cpp
+)
