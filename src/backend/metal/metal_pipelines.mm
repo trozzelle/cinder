@@ -9,7 +9,6 @@
 #include "backend/metal/metal_runtime.h"
 #include "backend/metal/quant/metal_quant_ops.h"
 #include "base/log.h"
-#include "core/glm5_model.h"
 #include "core/mla_model.h"
 
 #include <algorithm>
@@ -19,6 +18,7 @@
 #include <cstdio>
 #include <string>
 #include <vector>
+#include "core/model_config.h"
 
 namespace cinder::metal_internal
 {

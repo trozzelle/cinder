@@ -7,12 +7,12 @@
 
 #include "backend/metal/internal/metal_backend_impl.h"
 #include "backend/metal/quant/metal_quant_ops.h"
-#include "core/glm5_model.h"
 #include "shared/metal_params.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include "core/model_config.h"
 
 namespace cinder::metal_internal
 {

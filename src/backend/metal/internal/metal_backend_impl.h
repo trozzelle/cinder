@@ -15,18 +15,12 @@
 #include "backend/common/backend_state_coordinator.h"
 #include "backend/common/moe_cold_cpu.h"
 #include "backend/common/moe_expert_cache.h"
-#include "backend/common/scope_capture.h"
 #include "backend/common/sidecar_host.h"
 #include "backend/metal/internal/metal_backend_state.h"
 #include "backend/metal/internal/metal_backend_types.h"
 #include "backend/metal/quant/metal_quant_ops.h"
-#include "core/glm5_model.h"
-#include "core/mla_model.h"
 #include "core/model_config.h"
-#include "core/moe_grouping.h"
-#include "core/prefill_kernels.h"
 #include "core/scope_types.h"
-#include "fit/head_screen.h"
 #include "formats/model_store.h"
 #include "formats/model_weight_manifest.h"
 #include "shared/metal_params.h"
@@ -37,6 +31,11 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include "backend/common/kv_block_pool.h"
+#include "core/engine_options.h"
+#include "core/kv_types.h"
+#include "core/lora_types.h"
+#include "formats/lora.h"
 
 namespace cinder::metal_internal
 {

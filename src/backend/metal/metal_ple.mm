@@ -11,7 +11,6 @@
 #include "core/model_config.h"
 #include "formats/model_store.h"
 #include "formats/model_weight_manifest.h"
-#include "quant/ggml_dequant.h"
 #include "quant/quant_format.h"
 #include "shared/metal_params.h"
 
@@ -22,6 +21,7 @@
 #include <cstdint>
 #include <cstring>
 #include <vector>
+#include "core/engine_options.h"
 
 namespace cinder::metal_internal
 {

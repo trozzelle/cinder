@@ -22,6 +22,9 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "backend/common/sidecar_host.h"
+#include "backend/metal/sidecar_metal.h"
+#include "core/model_config.h"
 
 namespace cinder::metal_internal
 {

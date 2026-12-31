@@ -10,9 +10,7 @@
 #include "backend/metal/metal_residency.h"
 #include "backend/metal/metal_runtime.h"
 #include "base/log.h"
-#include "core/mla_model.h"
 #include "core/model_config.h"
-#include "core/prefill_kernels.h"
 #include "core/rope_math.h"
 #include "formats/model_store.h"
 #include "formats/model_weight_manifest.h"
@@ -26,6 +24,11 @@
 #include <cstring>
 #include <utility>
 #include <vector>
+#include "backend/common/backend_state_coordinator.h"
+#include "backend/common/moe_expert_cache.h"
+#include "backend/metal/quant/metal_quant_ops.h"
+#include "backend/metal/sidecar_metal.h"
+#include "fit/model_memory_geometry.h"
 
 namespace cinder::metal_internal
 {

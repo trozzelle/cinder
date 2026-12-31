@@ -6,13 +6,17 @@
 #import <Metal/Metal.h>
 
 #include "backend/metal/internal/metal_backend_impl.h"
-#include "core/rope_math.h"
 #include "shared/metal_params.h"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
+#include <cmath>
+#include "backend/common/backend_state_coordinator.h"
+#include "backend/common/kv_block_pool.h"
+#include "core/kv_types.h"
+#include "core/model_config.h"
 
 namespace cinder::metal_internal
 {

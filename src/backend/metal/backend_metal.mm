@@ -12,7 +12,6 @@
 #include "backend/metal/quant/metal_quant_ops.h"
 #include "backend/metal/sidecar_metal.h"
 #include "base/log.h"
-#include "core/moe_grouping.h"
 
 #include <macrdna/metal.h>
 
@@ -23,6 +22,10 @@
 #include <string>
 #include <utility>
 #include <vector>
+#import <Metal/Metal.h>
+#include "backend/common/moe_expert_cache.h"
+#include "core/engine_options.h"
+#include "core/model_config.h"
 
 namespace cinder::metal_internal
 {

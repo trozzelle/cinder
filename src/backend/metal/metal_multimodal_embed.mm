@@ -8,7 +8,6 @@
 #include "backend/metal/internal/metal_backend_impl.h"
 #include "backend/metal/quant/metal_quant_ops.h"
 #include "base/log.h"
-#include "fit/head_screen.h"
 #include "shared/metal_params.h"
 
 #include <algorithm>
@@ -18,6 +17,8 @@
 #include <cstring>
 #include <limits>
 #include <vector>
+#include "backend/common/backend.h"
+#include "core/model_config.h"
 
 namespace cinder::metal_internal
 {

@@ -11,13 +11,9 @@
 #import <Metal/Metal.h>
 
 #include "backend/common/backend.h"
-#include "backend/common/scope_capture.h"
 #include "backend/metal/quant/metal_quant_ops.h"
-#include "core/glm5_model.h"
-#include "core/mla_model.h"
 #include "core/model_config.h"
 #include "core/scope_types.h"
-#include "formats/model_store.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -26,6 +22,7 @@
 #include <limits>
 #include <unordered_map>
 #include <vector>
+#include "formats/lora.h"
 
 namespace cinder::metal_internal
 {

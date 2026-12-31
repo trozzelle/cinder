@@ -6,15 +6,16 @@
 
 #include "backend/metal/internal/metal_backend_impl.h"
 #include "core/glm5_model.h"
-#include "core/mla_model.h"
 #include "core/moe_grouping.h"
-#include "core/prefill_kernels.h"
 #include "shared/metal_params.h"
 
 #include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#import <Metal/Metal.h>
+#include "backend/metal/quant/metal_quant_ops.h"
+#include "core/model_config.h"
 
 namespace cinder::metal_internal
 {

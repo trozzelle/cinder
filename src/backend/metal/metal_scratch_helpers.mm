@@ -5,11 +5,8 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
-#include "backend/common/backend.h"
 #include "backend/metal/internal/metal_backend_impl.h"
-#include "core/glm5_model.h"
 #include "core/mla_model.h"
-#include "core/moe_grouping.h"
 #include "core/prefill_kernels.h"
 
 #include <algorithm>
@@ -18,6 +15,8 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include "core/engine_options.h"
+#include "core/model_config.h"
 
 namespace cinder::metal_internal
 {

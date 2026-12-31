@@ -9,7 +9,6 @@
 #include "backend/metal/metal_residency.h"
 #include "backend/metal/metal_runtime.h"
 #include "backend/metal/quant/metal_quant_ops.h"
-#include "core/glm5_model.h"
 #include "core/model_config.h"
 #include "formats/model_store.h"
 #include "formats/model_weight_manifest.h"

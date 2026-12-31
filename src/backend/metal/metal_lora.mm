@@ -5,7 +5,6 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
-#include "backend/common/backend.h"
 #include "backend/metal/internal/metal_backend_impl.h"
 #include "backend/metal/metal_residency.h"
 #include "backend/metal/metal_runtime.h"
@@ -20,6 +19,8 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "core/lora_types.h"
+#include "formats/lora.h"
 
 namespace cinder::metal_internal
 {

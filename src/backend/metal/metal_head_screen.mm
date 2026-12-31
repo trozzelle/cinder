@@ -15,7 +15,6 @@
 #include "fit/head_screen.h"
 #include "formats/model_store.h"
 #include "formats/model_weight_manifest.h"
-#include "quant/quant_format.h"
 #include "shared/metal_params.h"
 
 #include <algorithm>
@@ -26,6 +25,8 @@
 #include <cstring>
 #include <limits>
 #include <utility>
+#include "core/engine_options.h"
+#include "formats/lora.h"
 
 namespace cinder::metal_internal
 {

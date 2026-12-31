@@ -8,15 +8,15 @@
 #include "backend/metal/internal/metal_backend_impl.h"
 #include "backend/metal/quant/metal_quant_ops.h"
 #include "base/log.h"
-#include "core/glm5_model.h"
-#include "core/mla_model.h"
-#include "core/rope_math.h"
 #include "shared/metal_params.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include "backend/common/backend_state_coordinator.h"
+#include "backend/common/kv_block_pool.h"
+#include "core/model_config.h"
 
 namespace cinder::metal_internal
 {

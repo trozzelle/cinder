@@ -13,6 +13,9 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cmath>
+#include "backend/metal/quant/metal_quant_ops.h"
+#include "core/model_config.h"
 
 namespace cinder::metal_internal
 {

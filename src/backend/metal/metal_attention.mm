@@ -16,6 +16,11 @@
 #include <cstdint>
 #include <cstring>
 #include <vector>
+#include "backend/common/kv_block_pool.h"
+#include "core/engine_options.h"
+#include "core/kv_types.h"
+#include "core/model_config.h"
+#include "core/prefill_kernels.h"
 
 namespace cinder::metal_internal
 {

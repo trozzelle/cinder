@@ -8,7 +8,6 @@
 #include "backend/metal/internal/metal_backend_impl.h"
 #include "backend/metal/quant/metal_quant_ops.h"
 #include "base/log.h"
-#include "core/glm5_model.h"
 #include "core/model_config.h"
 #include "formats/model_store.h"
 #include "formats/model_weight_manifest.h"

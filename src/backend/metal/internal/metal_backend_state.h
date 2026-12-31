@@ -13,23 +13,17 @@
 #include "backend/common/backend.h"
 #include "backend/common/backend_state_coordinator.h"
 #include "backend/common/moe_expert_cache.h"
-#include "backend/common/scope_capture.h"
 #include "backend/metal/internal/metal_backend_types.h"
 #include "backend/metal/metal_runtime.h"
 #include "backend/metal/quant/metal_quant_ops.h"
 #include "backend/metal/sidecar_metal.h"
 #include "core/glm5_model.h"
-#include "core/mla_model.h"
 #include "core/model_config.h"
-#include "core/moe_grouping.h"
-#include "core/prefill_kernels.h"
-#include "core/rope_math.h"
 #include "core/scope_types.h"
 #include "fit/head_screen.h"
 #include "fit/model_memory_geometry.h"
 #include "formats/model_store.h"
 #include "quant/quant_format.h"
-#include "shared/metal_params.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -37,6 +31,9 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "core/engine_options.h"
+#include "core/lora_types.h"
+#include "formats/lora.h"
 
 namespace cinder::metal_internal
 {
@@ -541,7 +538,6 @@ struct MetalBackendState {
 	uint32_t hs_scratch_blocks_ = 0u;
 	uint32_t hs_scratch_hot_ = 0u;
 
-	/* Cinder Scope capture context & transient split-MoE pre-hidden state */
 	/* Cinder Scope capture context & transient split-MoE pre-hidden state */
 	const scope::ScopePlan *scope_plan_ = nullptr;
 	scope::ScopeStepCapture *scope_capture_ = nullptr;

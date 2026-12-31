@@ -6,7 +6,6 @@
 #import <Metal/Metal.h>
 
 #include "backend/metal/internal/metal_backend_impl.h"
-#include "core/glm5_model.h"
 #include "shared/metal_params.h"
 
 #include <algorithm>
@@ -14,6 +13,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <vector>
+#include "backend/metal/quant/metal_quant_ops.h"
+#include "core/model_config.h"
 
 namespace cinder::metal_internal
 {

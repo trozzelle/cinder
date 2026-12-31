@@ -10,7 +10,6 @@
 #include "backend/metal/internal/metal_backend_impl.h"
 #include "backend/metal/metal_residency.h"
 #include "backend/metal/metal_runtime.h"
-#include "core/mla_model.h"
 #include "core/model_config.h"
 #include "core/rope_math.h"
 
@@ -22,6 +21,7 @@
 #include <cstdint>
 #include <cstring>
 #include <vector>
+#include "core/kv_types.h"
 
 namespace cinder::metal_internal
 {

@@ -3,8 +3,6 @@
  */
 
 #include "backend/metal/internal/metal_backend_impl.h"
-#include "core/glm5_model.h"
-#include "core/mla_model.h"
 #include "core/model_config.h"
 #include "formats/model_weight_manifest.h"
 

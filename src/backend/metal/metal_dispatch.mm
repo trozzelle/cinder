@@ -17,6 +17,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include "backend/metal/sidecar_metal.h"
+#include "core/model_config.h"
 
 namespace cinder::metal_internal
 {
