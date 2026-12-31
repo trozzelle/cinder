@@ -41,8 +41,6 @@ void read_floats_wire(const uint8_t *src, float *dst, size_t n, bool wire_f32)
 	}
 }
 
-/* Weights of one physical layer. */
-
 /*
  * Zero-copy Inkling2BoundaryState transport for visit-aware layer-split:
  * byte-identical to Inkling2CpuBackend (Inkling2BoundaryHeader + x + blk[0..nb) +

@@ -8,7 +8,6 @@
 #define CINDER_MODALITIES_INKLING2_HIP_INTERNAL_INKLING2_HIP_IMPL_H
 
 #include "backend/common/backend.h"
-#include "backend/common/scope_capture.h"
 #include "backend/hip/hip_graph_cache.h"
 #include "backend/hip/hip_runtime.h"
 #include "backend/hip/quant/hip_quant_ops.h"

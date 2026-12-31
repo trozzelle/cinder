@@ -11,13 +11,11 @@
 #import <Metal/Metal.h>
 
 #include "backend/common/backend.h"
-#include "backend/common/scope_capture.h"
 #include "backend/metal/metal_runtime.h"
 #include "backend/metal/quant/metal_quant_ops.h"
 #include "core/model_config.h"
 #include "core/scope_types.h"
 #include "modalities/inkling2/inkling2_model.h"
-#include "quant/quant_format.h"
 
 #include <cstddef>
 #include <cstdint>

@@ -5,7 +5,6 @@
 #include "modalities/tts/core/metal/internal/tts_metal_impl.h"
 #include "modalities/audio/audio_mel.h"
 
-#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstddef>

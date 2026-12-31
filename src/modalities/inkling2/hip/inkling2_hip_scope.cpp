@@ -3,6 +3,7 @@
  */
 
 #include "modalities/inkling2/hip/internal/inkling2_hip_impl.h"
+#include "backend/common/scope_capture.h"
 
 #include <algorithm>
 #include <cmath>

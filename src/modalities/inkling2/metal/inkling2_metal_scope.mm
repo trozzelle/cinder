@@ -3,6 +3,7 @@
  */
 
 #include "modalities/inkling2/metal/internal/inkling2_metal_impl.h"
+#include "backend/common/scope_capture.h"
 #include "shared/metal_params.h"
 
 #include <algorithm>
