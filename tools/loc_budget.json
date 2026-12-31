@@ -134,8 +134,6 @@
     "src/server/routes/server_anthropic.cpp": 950,
     "src/server/routes/server_openai.cpp": 1446,
     "src/server/routes/server_responses.cpp": 1207,
-    "src/text/grammar.cpp": 8951,
-    "src/text/jinja.cpp": 4566,
     "src/text/tokenizer.cpp": 4006,
     "src/text/tool_call.cpp": 2295,
     "src/text/tool_call_grammar.cpp": 1145,

@@ -1,0 +1,13 @@
+set(CINDER_JINJA_SRCS
+  "${CMAKE_SOURCE_DIR}/src/text/jinja/eval_builtins.cpp"
+  "${CMAKE_SOURCE_DIR}/src/text/jinja/eval_expr.cpp"
+  "${CMAKE_SOURCE_DIR}/src/text/jinja/eval_filters.cpp"
+  "${CMAKE_SOURCE_DIR}/src/text/jinja/eval_methods.cpp"
+  "${CMAKE_SOURCE_DIR}/src/text/jinja/eval_stmt.cpp"
+  "${CMAKE_SOURCE_DIR}/src/text/jinja/expr_parser.cpp"
+  "${CMAKE_SOURCE_DIR}/src/text/jinja/lexer.cpp"
+  "${CMAKE_SOURCE_DIR}/src/text/jinja/program.cpp"
+  "${CMAKE_SOURCE_DIR}/src/text/jinja/string_utils.cpp"
+  "${CMAKE_SOURCE_DIR}/src/text/jinja/template_parser.cpp"
+  "${CMAKE_SOURCE_DIR}/src/text/jinja/value.cpp"
+)
