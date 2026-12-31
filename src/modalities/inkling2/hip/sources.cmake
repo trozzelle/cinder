@@ -1,0 +1,11 @@
+set(CINDER_INKLING2_HIP_SRCS
+  "${CMAKE_SOURCE_DIR}/src/modalities/inkling2/hip/inkling2_hip_runtime.cpp"
+  "${CMAKE_SOURCE_DIR}/src/modalities/inkling2/hip/inkling2_hip_weights.cpp"
+  "${CMAKE_SOURCE_DIR}/src/modalities/inkling2/hip/inkling2_hip_state_scratch.cpp"
+  "${CMAKE_SOURCE_DIR}/src/modalities/inkling2/hip/inkling2_hip_kernels_moe.cpp"
+  "${CMAKE_SOURCE_DIR}/src/modalities/inkling2/hip/inkling2_hip_step.cpp"
+  "${CMAKE_SOURCE_DIR}/src/modalities/inkling2/hip/inkling2_hip_forward.cpp"
+  "${CMAKE_SOURCE_DIR}/src/modalities/inkling2/hip/inkling2_hip_boundary.cpp"
+  "${CMAKE_SOURCE_DIR}/src/modalities/inkling2/hip/inkling2_hip_split_moe.cpp"
+  "${CMAKE_SOURCE_DIR}/src/modalities/inkling2/hip/inkling2_hip_scope.cpp"
+)
