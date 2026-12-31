@@ -1,0 +1,11 @@
+set(CINDER_INKLING2_METAL_SRCS
+  "${CMAKE_SOURCE_DIR}/src/modalities/inkling2/metal/inkling2_metal_runtime.mm"
+  "${CMAKE_SOURCE_DIR}/src/modalities/inkling2/metal/inkling2_metal_weights.mm"
+  "${CMAKE_SOURCE_DIR}/src/modalities/inkling2/metal/inkling2_metal_state_scratch.mm"
+  "${CMAKE_SOURCE_DIR}/src/modalities/inkling2/metal/inkling2_metal_encoders.mm"
+  "${CMAKE_SOURCE_DIR}/src/modalities/inkling2/metal/inkling2_metal_visit_encode.mm"
+  "${CMAKE_SOURCE_DIR}/src/modalities/inkling2/metal/inkling2_metal_step.mm"
+  "${CMAKE_SOURCE_DIR}/src/modalities/inkling2/metal/inkling2_metal_boundary.mm"
+  "${CMAKE_SOURCE_DIR}/src/modalities/inkling2/metal/inkling2_metal_split_moe.mm"
+  "${CMAKE_SOURCE_DIR}/src/modalities/inkling2/metal/inkling2_metal_scope.mm"
+)

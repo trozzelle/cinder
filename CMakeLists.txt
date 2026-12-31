@@ -208,12 +208,14 @@ add_library(cinder_modality_stt STATIC
 cinder_configure_objcxx(cinder_modality_stt)
 target_link_libraries(cinder_modality_stt PUBLIC cinder_modality_audio)
 
+include(src/modalities/tts/core/hip/sources.cmake)
+include(src/modalities/tts/core/metal/sources.cmake)
 add_library(cinder_modality_tts STATIC
   src/modalities/tts/core/tts_voice_cache.cpp
   src/modalities/tts/core/tts_clone_cpu.cpp
   src/modalities/tts/core/tts_cpu.cpp
-  src/modalities/tts/core/tts_hip.cpp
-  src/modalities/tts/core/tts_metal.mm
+  ${CINDER_TTS_HIP_SRCS}
+  ${CINDER_TTS_METAL_SRCS}
   src/modalities/tts/kokoro/kokoro_g2p.cpp
   src/modalities/tts/kokoro/kokoro_tts_model.cpp
   src/modalities/tts/kokoro/kokoro_cpu.cpp
@@ -228,11 +230,13 @@ add_library(cinder_modality_tts STATIC
 cinder_configure_objcxx(cinder_modality_tts)
 target_link_libraries(cinder_modality_tts PUBLIC cinder_modality_audio z)
 
+include(src/modalities/inkling2/hip/sources.cmake)
+include(src/modalities/inkling2/metal/sources.cmake)
 add_library(cinder_modality_inkling2 STATIC
   src/modalities/inkling2/inkling2_model.cpp
   src/modalities/inkling2/inkling2_cpu.cpp
-  src/modalities/inkling2/inkling2_hip.cpp
-  src/modalities/inkling2/inkling2_metal.mm
+  ${CINDER_INKLING2_HIP_SRCS}
+  ${CINDER_INKLING2_METAL_SRCS}
 )
 cinder_configure_objcxx(cinder_modality_inkling2)
 target_link_libraries(cinder_modality_inkling2 PUBLIC cinder_backend_metal cinder_backend_hip)
