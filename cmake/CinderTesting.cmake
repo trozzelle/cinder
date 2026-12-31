@@ -74,6 +74,7 @@ function(cinder_add_fuzz_target)
   cinder_probe_libfuzzer(_has_libfuzzer)
   add_executable("${ARG_NAME}" ${ARG_SRCS})
   target_include_directories("${ARG_NAME}" PRIVATE
+    "${CMAKE_SOURCE_DIR}/include"
     "${CMAKE_SOURCE_DIR}/src"
     "${CMAKE_SOURCE_DIR}/tests"
   )

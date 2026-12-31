@@ -35,7 +35,7 @@ option(CINDER_STAGE_RELEASE_ARTIFACTS "Copy release binaries to repo build/ for 
 option(CINDER_STAGE_KERNELS "Copy compiled GPU kernels to repo build/engine/ for in-tree runtime/test discovery" ON)
 option(CINDER_LINK_COMPILE_COMMANDS "Create repo-root compile_commands.json symlink to active build preset" ON)
 
-if(CMAKE_EXPORT_COMPILE_COMMANDS AND CINDER_LINK_COMPILE_COMMANDS)
+if(CMAKE_EXPORT_COMPILE_COMMANDS AND CINDER_LINK_COMPILE_COMMANDS AND NOT CINDER_ENABLE_FUZZ)
   if(NOT "${CMAKE_BINARY_DIR}" STREQUAL "${CMAKE_SOURCE_DIR}")
     set(_cinder_cc_link "${CMAKE_SOURCE_DIR}/compile_commands.json")
     if(IS_SYMLINK "${_cinder_cc_link}")
