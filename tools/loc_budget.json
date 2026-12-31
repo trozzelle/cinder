@@ -157,7 +157,6 @@
     "tests/backend/hip/test_device_runtimes.cpp": 2093,
     "tests/backend/hip/test_engine_cuda_mock.cpp": 2009,
     "tests/backend/hip/test_engine_eagle3_hip.cpp": 1735,
-    "tests/backend/hip/test_engine_hip_mock.cpp": 21840,
     "tests/backend/hip/test_engine_lora_hip.cpp": 1401,
     "tests/backend/hip/test_engine_moe_cache_hip.cpp": 838,
     "tests/backend/hip/test_engine_ws1c_hip.cpp": 1240,
