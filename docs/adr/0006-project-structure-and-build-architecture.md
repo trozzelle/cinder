@@ -28,6 +28,7 @@ Every top-level directory under `src/` maps to a CMake `STATIC` library (or sibl
 - **L8 `apps/{cinder,cinder-infer,cinder-serve}/` + `tui/`:** Thin executable entrypoints and the Rust TUI workspace.
 - **GPU Shaders (`kernels/{shared,metal,metal4,hip}/`):** Organized by target backend and functional category (`core/`, `attn/`, `quant/`, `models/`, `modalities/`) with thin umbrella TUs (`metal_ops.metal`, `metal4_ops.metal`, `r9700_ops.hip`) preserving single-TU `.metallib` / `.hsaco` / `.cubin` compilation.
 - **Narrow Public ABI (`include/cinder/`):** Reserved strictly for stable external consumer headers; internal engine headers never reside under `include/`.
+- **Mirrored Test Tree (`tests/`):** Organized into `tests/{harness,unit,backend,runtime,modalities,server,scope,cli,fuzz}/` mirroring the `src/` layer taxonomy (`#include "harness/<file>.h"` for shared test fixtures and mock GPU drivers).
 
 ### 2. Zero-GPU Compile-Time Isolation
 Libraries `L0`–`L3` (`base`, `core`, `quant`, `formats`, `text`, `fit`), `scope/store`, and `cli` MUST NOT receive Metal, HIP, CUDA, Objective-C++, or `<macrdna/...>` include paths or link dependencies. Zero-GPU fuzz targets compile on Linux without macOS stubs.

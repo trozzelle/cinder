@@ -141,10 +141,10 @@ perf-gate:
 	./build/cmake-release/test_engine_kernel_gate --backend metal --mode perf --matmul-path all
 
 test-dock-agent:
-	python3 -m unittest tests/test_cinder_dock_agent.py
+	python3 -m unittest tests/unit/tools/test_cinder_dock_agent.py
 
 test-cinder-install:
-	bash tests/test_cinder_install.sh
+	bash tests/cli/test_cinder_install.sh
 
 # ---------------------------------------------------------------------------
 # Zero-GPU fuzzing & LLVM source coverage
@@ -208,8 +208,8 @@ CLANG_FORMAT ?= $(or $(firstword $(wildcard /opt/homebrew/opt/llvm@22/bin/clang-
 FORMAT_BASE ?=
 FORMAT_ALL ?= 0
 
-LINT_SH_FILES := install.sh $(sort $(wildcard scripts/*.sh tests/*.sh))
-LINT_PY_FILES := $(sort $(wildcard tools/*.py tests/*.py))
+LINT_SH_FILES := install.sh $(sort $(wildcard scripts/*.sh tests/*.sh tests/*/*.sh))
+LINT_PY_FILES := $(sort $(wildcard tools/*.py tests/*.py tests/*/*.py tests/*/*/*.py))
 FORMAT_CPP_PATHSPEC := apps src tests ':(exclude)third_party'
 FORMAT_CPP_EXTS := c,h,cpp,hpp,cc,mm,m
 FORMAT_CPP_REGEX := \.(c|h|cpp|hpp|cc|mm|m)$$

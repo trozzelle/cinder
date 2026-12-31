@@ -341,7 +341,7 @@ jobs:
 
       - name: Run dock agent unit tests
         if: steps.changes.outputs.code == 'true'
-        run: python3 -m unittest tests/test_cinder_dock_agent.py
+        run: python3 -m unittest tests/unit/tools/test_cinder_dock_agent.py
 
       - name: Verify installer, prefix relocatability, dist archive, and Homebrew formula
         if: steps.changes.outputs.code == 'true'
