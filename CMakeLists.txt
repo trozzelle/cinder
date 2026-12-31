@@ -288,10 +288,12 @@ add_library(cinder_scope STATIC
 )
 target_link_libraries(cinder_scope PUBLIC cinder_runtime cinder_scope_store)
 
+include(src/server/sources.cmake)
+
 add_library(cinder_server STATIC
   src/server/media_ingest.cpp
   src/server/responses_store.cpp
-  src/server/server.cpp
+  ${CINDER_SERVER_SPLIT_SRCS}
   src/server/server_output_router.cpp
   src/server/routes/server_openai.cpp
   src/server/routes/server_audio.cpp

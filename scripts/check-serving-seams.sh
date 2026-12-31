@@ -4,7 +4,7 @@
 # (docs/adr/0005-shared-http-transport-and-option-schema.md).
 #
 # Verifies:
-#   1. Zero thread_local CORS/reply globals in server.cpp / scope_server.cpp.
+#   1. Zero thread_local CORS/reply globals in src/server/**/*.{h,cpp} / scope_server.cpp.
 #   2. Single HttpTransport owner for HTTP/auth/CORS/chunked primitives.
 #   3. Transitive zero-GPU isolation of engine_options.{h,cpp} and
 #      http_transport.{h,cpp}, plus zero duplicate option-schema helpers/casts.
@@ -403,11 +403,17 @@ def check_no_thread_local_reply(
 ) -> list[str]:
     errs: list[str] = []
     pat = re.compile(r"\bthread_local\b.*(?:cors|reply_origin|CorsReplyPolicy|g_scope_reply)", re.I)
-    for rel in ("src/server/server.cpp", "src/scope/scope_server.cpp"):
-        if rel in allowlist:
-            continue
-        p = root / rel
-        if not p.is_file():
+    files: list[pathlib.Path] = []
+    server_dir = root / "src" / "server"
+    if server_dir.is_dir():
+        for ext in ("*.h", "*.cpp"):
+            files.extend(server_dir.rglob(ext))
+    scope_server = root / "src" / "scope" / "scope_server.cpp"
+    if scope_server.is_file():
+        files.append(scope_server)
+    for p in sorted(set(files)):
+        rel = p.relative_to(root).as_posix()
+        if rel in allowlist or not p.is_file():
             continue
         code = strip_c_comments(p.read_text(encoding="utf-8"))
         for ln, txt in find_line_matches(code, pat):
@@ -1121,9 +1127,15 @@ def run_self_tests() -> None:
         )
     ) == []
 
-    # 1. thread_local CORS/reply globals rejected.
+    # 1. thread_local CORS/reply globals rejected (across split src/server/** and scope_server.cpp).
     errs = check_all(with_file("src/server/server.cpp", "thread_local CorsReplyPolicy g_cors_reply_policy;\n"))
     assert len(errs) == 1 and "thread_local" in errs[0], errs
+    errs = check_all(with_file("src/server/server_http_loop.cpp", "thread_local CorsReplyPolicy g_cors_reply_policy;\n"))
+    assert len(errs) == 1 and "src/server/server_http_loop.cpp" in errs[0] and "thread_local" in errs[0], errs
+    errs = check_all(with_file("src/server/internal/server_impl.h", "thread_local std::string g_cors_origin;\n"))
+    assert len(errs) == 1 and "src/server/internal/server_impl.h" in errs[0] and "thread_local" in errs[0], errs
+    errs = check_all(with_file("src/server/routes/server_openai.cpp", "thread_local std::string g_reply_origin;\n"))
+    assert len(errs) == 1 and "src/server/routes/server_openai.cpp" in errs[0] and "thread_local" in errs[0], errs
     errs = check_all(with_file("src/scope/scope_server.cpp", "thread_local std::string g_scope_reply_origin;\n"))
     assert len(errs) == 1 and "thread_local" in errs[0], errs
 
