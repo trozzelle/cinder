@@ -1,0 +1,12 @@
+set(CINDER_GGUF_SRCS
+  "${CMAKE_SOURCE_DIR}/src/formats/gguf/config_parse_core.cpp"
+  "${CMAKE_SOURCE_DIR}/src/formats/gguf/config_parse_gemma.cpp"
+  "${CMAKE_SOURCE_DIR}/src/formats/gguf/config_parse_hybrid.cpp"
+  "${CMAKE_SOURCE_DIR}/src/formats/gguf/config_parse_inkling_mla.cpp"
+  "${CMAKE_SOURCE_DIR}/src/formats/gguf/config_parse_swa_rope.cpp"
+  "${CMAKE_SOURCE_DIR}/src/formats/gguf/config_parse_variants.cpp"
+  "${CMAKE_SOURCE_DIR}/src/formats/gguf/metadata.cpp"
+  "${CMAKE_SOURCE_DIR}/src/formats/gguf/reader.cpp"
+  "${CMAKE_SOURCE_DIR}/src/formats/gguf/shards.cpp"
+  "${CMAKE_SOURCE_DIR}/src/formats/gguf/tensor_and_vision.cpp"
+)
