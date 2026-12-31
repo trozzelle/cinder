@@ -262,10 +262,11 @@ endif()
 # ---------------------------------------------------------------------------
 # L6: Runtime (Scheduler, Prefix/KV Caches, Speculation, Calibration, Session)
 # ---------------------------------------------------------------------------
+include(src/runtime/scheduler/sources.cmake)
+
 add_library(cinder_runtime STATIC
-  src/runtime/scheduler/scheduler.cpp
+  ${CINDER_SCHEDULER_SPLIT_SRCS}
   src/runtime/scheduler/scheduler_topology.cpp
-  src/runtime/scheduler/scheduler_exec.cpp
   src/runtime/cache/prefix_disk_store.cpp
   src/runtime/cache/prefix_cache.cpp
   src/runtime/cache/kv_swap_store.cpp

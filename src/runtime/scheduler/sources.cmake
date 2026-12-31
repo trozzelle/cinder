@@ -1,0 +1,25 @@
+set(CINDER_SCHEDULER_SPLIT_SRCS
+  src/runtime/scheduler/scheduler.cpp
+  src/runtime/scheduler/scheduler_calibration.cpp
+  src/runtime/scheduler/scheduler_decode.cpp
+  src/runtime/scheduler/scheduler_embed.cpp
+  src/runtime/scheduler/scheduler_exec.cpp
+  src/runtime/scheduler/scheduler_fingerprint.cpp
+  src/runtime/scheduler/scheduler_harvest.cpp
+  src/runtime/scheduler/scheduler_init_models.cpp
+  src/runtime/scheduler/scheduler_init_pd.cpp
+  src/runtime/scheduler/scheduler_init_spec.cpp
+  src/runtime/scheduler/scheduler_init_split.cpp
+  src/runtime/scheduler/scheduler_lora.cpp
+  src/runtime/scheduler/scheduler_multimodal.cpp
+  src/runtime/scheduler/scheduler_pd.cpp
+  src/runtime/scheduler/scheduler_preempt.cpp
+  src/runtime/scheduler/scheduler_prefill.cpp
+  src/runtime/scheduler/scheduler_prefix.cpp
+  src/runtime/scheduler/scheduler_sampling.cpp
+  src/runtime/scheduler/scheduler_score.cpp
+  src/runtime/scheduler/scheduler_sizing.cpp
+  src/runtime/scheduler/scheduler_slots.cpp
+  src/runtime/scheduler/scheduler_spec.cpp
+  src/runtime/scheduler/scheduler_spec_batched.cpp
+)
