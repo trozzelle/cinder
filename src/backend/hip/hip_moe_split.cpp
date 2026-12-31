@@ -11,6 +11,9 @@
 #include <cstdint>
 #include <cstring>
 #include <vector>
+#include "backend/common/backend_state_coordinator.h"
+#include "core/engine_options.h"
+#include "core/model_config.h"
 
 namespace cinder::hip_internal
 {

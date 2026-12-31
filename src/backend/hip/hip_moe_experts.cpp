@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include "formats/model_store.h"
 
 namespace cinder::hip_internal
 {

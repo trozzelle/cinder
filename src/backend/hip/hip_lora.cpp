@@ -14,6 +14,8 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "backend/hip/hip_runtime.h"
+#include "formats/lora.h"
 
 namespace cinder::hip_internal
 {

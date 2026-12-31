@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include <memory>
+#include "core/model_config.h"
 
 namespace cinder::hip_internal
 {

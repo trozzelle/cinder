@@ -7,7 +7,6 @@
 #include "core/kv_types.h"
 #include "core/model_config.h"
 #include "core/rope_math.h"
-#include "fit/model_memory_geometry.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -16,6 +15,9 @@
 #include <cstring>
 #include <limits>
 #include <vector>
+#include "backend/common/backend_state_coordinator.h"
+#include "backend/common/kv_block_pool.h"
+#include "backend/common/moe_expert_cache.h"
 
 namespace cinder::hip_internal
 {

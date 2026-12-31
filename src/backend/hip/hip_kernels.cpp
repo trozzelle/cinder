@@ -2,15 +2,17 @@
  * Cinder: backend/hip/hip_kernels.cpp
  */
 #include "backend/hip/internal/hip_backend_impl.h"
-#include "backend/common/backend.h"
 #include "backend/hip/quant/hip_quant_ops.h"
 #include "base/log.h"
 #include "core/model_config.h"
-#include "core/prefill_kernels.h"
 
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <string>
+#include "backend/hip/hip_runtime.h"
+#include "backend/hip/sidecar_hip.h"
+#include "core/engine_options.h"
 
 namespace cinder::hip_internal
 {

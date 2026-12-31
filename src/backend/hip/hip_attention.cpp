@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cmath>
 
 namespace cinder::hip_internal
 {

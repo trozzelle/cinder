@@ -3,8 +3,6 @@
  */
 #include "backend/hip/internal/hip_backend_impl.h"
 #include "backend/hip/quant/hip_quant_ops.h"
-#include "core/glm5_model.h"
-#include "core/mla_model.h"
 #include "core/model_config.h"
 #include "formats/model_weight_manifest.h"
 

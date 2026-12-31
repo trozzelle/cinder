@@ -2,7 +2,6 @@
  * Cinder: backend/hip/hip_recurrent_state.cpp
  */
 #include "backend/hip/internal/hip_backend_impl.h"
-#include "core/glm5_model.h"
 #include "core/kv_types.h"
 #include "core/model_config.h"
 
@@ -10,6 +9,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include "backend/common/backend_state_coordinator.h"
 
 namespace cinder::hip_internal
 {

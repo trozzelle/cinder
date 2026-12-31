@@ -19,7 +19,6 @@
 #include "core/model_config.h"
 #include "core/scope_types.h"
 #include "formats/model_store.h"
-#include "formats/model_weight_manifest.h"
 
 #include <macrdna/metal.h>
 
@@ -29,6 +28,8 @@
 #include <memory>
 #include <unordered_map>
 #include <vector>
+#include "formats/lora.h"
+#include "quant/quant_format.h"
 
 namespace cinder::hip_internal
 {

@@ -11,6 +11,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include "backend/common/backend_state_coordinator.h"
+#include "backend/common/kv_block_pool.h"
+#include "core/model_config.h"
 
 namespace cinder::hip_internal
 {

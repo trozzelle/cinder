@@ -5,7 +5,6 @@
 #include "backend/common/backend.h"
 #include "core/model_config.h"
 #include "formats/model_store.h"
-#include "quant/ggml_dequant.h"
 #include "quant/quant_format.h"
 
 #include <algorithm>
@@ -16,6 +15,7 @@
 #include <cstring>
 #include <utility>
 #include <vector>
+#include "core/engine_options.h"
 
 namespace cinder::hip_internal
 {

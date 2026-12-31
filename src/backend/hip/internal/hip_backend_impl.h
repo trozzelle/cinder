@@ -18,9 +18,7 @@
 #include "core/kv_types.h"
 #include "core/lora_types.h"
 #include "core/model_config.h"
-#include "core/prefill_kernels.h"
 #include "core/scope_types.h"
-#include "fit/model_memory_geometry.h"
 #include "formats/model_store.h"
 #include "formats/model_weight_manifest.h"
 
@@ -30,6 +28,10 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include "backend/common/backend_state_coordinator.h"
+#include "backend/common/kv_block_pool.h"
+#include "backend/hip/hip_runtime.h"
+#include "formats/lora.h"
 
 namespace cinder::hip_internal
 {

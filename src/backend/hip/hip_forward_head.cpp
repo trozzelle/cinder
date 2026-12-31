@@ -5,7 +5,6 @@
 #include "backend/hip/quant/hip_quant_ops.h"
 #include "base/log.h"
 #include "core/engine_options.h"
-#include "core/lora_types.h"
 #include "core/model_config.h"
 #include "fit/head_screen.h"
 #include "formats/model_store.h"
@@ -17,6 +16,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include "backend/common/backend.h"
+#include "backend/hip/hip_runtime.h"
+#include "formats/lora.h"
 
 namespace cinder::hip_internal
 {

@@ -10,6 +10,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include "backend/common/backend_state_coordinator.h"
 
 namespace cinder::hip_internal
 {

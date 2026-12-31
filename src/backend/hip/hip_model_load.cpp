@@ -3,7 +3,6 @@
  */
 #include "backend/hip/internal/hip_backend_impl.h"
 #include "base/log.h"
-#include "core/glm5_model.h"
 #include "core/mla_model.h"
 #include "core/model_config.h"
 #include "core/rope_math.h"
@@ -16,6 +15,9 @@
 #include <cstdint>
 #include <utility>
 #include <vector>
+#include "backend/common/backend_state_coordinator.h"
+#include "backend/common/moe_expert_cache.h"
+#include "fit/model_memory_geometry.h"
 
 namespace cinder::hip_internal
 {

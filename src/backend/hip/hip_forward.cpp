@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <limits>
 #include <vector>
+#include "backend/common/backend_state_coordinator.h"
 
 namespace cinder::hip_internal
 {

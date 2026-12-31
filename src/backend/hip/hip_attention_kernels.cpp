@@ -10,6 +10,10 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cmath>
+#include "backend/common/backend_state_coordinator.h"
+#include "backend/common/kv_block_pool.h"
+#include "core/kv_types.h"
 
 namespace cinder::hip_internal
 {

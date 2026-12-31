@@ -2,13 +2,15 @@
  * Cinder: backend/hip/hip_graph.cpp
  */
 #include "backend/hip/internal/hip_backend_impl.h"
-#include "backend/common/backend.h"
 #include "backend/hip/hip_graph_cache.h"
 #include "core/model_config.h"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include "backend/common/backend_state_coordinator.h"
+#include "backend/common/moe_expert_cache.h"
+#include "backend/hip/hip_runtime.h"
 
 namespace cinder::hip_internal
 {

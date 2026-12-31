@@ -7,10 +7,8 @@
 #ifndef CINDER_BACKEND_HIP_INTERNAL_HIP_BACKEND_TYPES_H
 #define CINDER_BACKEND_HIP_INTERNAL_HIP_BACKEND_TYPES_H
 
-#include "backend/common/backend.h"
 #include "backend/hip/hip_runtime.h"
 #include "backend/hip/quant/hip_quant_ops.h"
-#include "core/lora_types.h"
 #include "core/mla_model.h"
 #include "core/model_config.h"
 #include "fit/model_memory_geometry.h"
@@ -21,6 +19,8 @@
 #include <cstdint>
 #include <limits>
 #include <vector>
+#include "core/engine_options.h"
+#include "formats/lora.h"
 
 namespace cinder::hip_internal
 {

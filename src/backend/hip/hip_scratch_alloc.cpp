@@ -3,7 +3,6 @@
  */
 #include "backend/hip/internal/hip_backend_impl.h"
 #include "core/glm5_model.h"
-#include "core/mla_model.h"
 #include "core/moe_grouping.h"
 
 #include <algorithm>
@@ -11,6 +10,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <vector>
+#include <initializer_list>
+#include "backend/common/moe_expert_cache.h"
+#include "core/model_config.h"
 
 namespace cinder::hip_internal
 {

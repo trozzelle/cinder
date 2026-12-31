@@ -14,6 +14,11 @@
 #include <cstring>
 #include <limits>
 #include <vector>
+#include "backend/common/backend_state_coordinator.h"
+#include "backend/common/moe_expert_cache.h"
+#include "backend/hip/sidecar_hip.h"
+#include "formats/model_store.h"
+#include "formats/model_weight_manifest.h"
 
 namespace cinder::hip_internal
 {

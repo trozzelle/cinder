@@ -3,7 +3,6 @@
  */
 #include "backend/hip/internal/hip_backend_impl.h"
 #include "backend/common/backend.h"
-#include "fit/model_memory_geometry.h"
 
 #include <macrdna/metal.h>
 
@@ -13,6 +12,8 @@
 #include <cstdint>
 #include <limits>
 #include <vector>
+#include "backend/common/backend_state_coordinator.h"
+#include "core/kv_types.h"
 
 namespace cinder::hip_internal
 {

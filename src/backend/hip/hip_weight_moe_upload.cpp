@@ -15,6 +15,8 @@
 #include <limits>
 #include <string>
 #include <vector>
+#include "backend/common/moe_expert_cache.h"
+#include "formats/model_store.h"
 
 namespace cinder::hip_internal
 {
