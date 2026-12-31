@@ -194,12 +194,15 @@ inline bool json_f32x3(const JsonValue *o, const char *key, float out[3])
 	const JsonValue *v = o ? o->find(key) : nullptr;
 	if (!v || !v->is_array() || v->as_array().size() != 3u)
 		return false;
+	float tmp[3];
 	for (size_t i = 0u; i < 3u; i++) {
 		const JsonValue &e = v->as_array()[i];
 		if (!e.is_number())
 			return false;
-		out[i] = static_cast<float>(e.as_double(0.0));
+		tmp[i] = static_cast<float>(e.as_double(0.0));
 	}
+	for (size_t i = 0u; i < 3u; i++)
+		out[i] = tmp[i];
 	return true;
 }
 

@@ -79,10 +79,10 @@ This ADR defines the **binding architectural contract** for adding new weight fo
 | Concern | Owning Module(s) | Never Put In |
 |---|---|---|
 | Format IDs & `WeightBundle`/`PlaneLayout` descriptors | `src/core/model_config.h` | `GgmlType` (non-GGUF IDs) |
-| Format detection & `ModelStore` factory | `open_model_store()` (`src/formats/model_store.cpp`) | `gguf.cpp`, `mlx_safetensors.cpp`, backends |
+| Format detection & `ModelStore` factory | `open_model_store()` (`src/formats/model_store.cpp`) | `src/formats/gguf/**`, `mlx_safetensors.cpp`, backends |
 | Shared HF `config.json`, `tokenizer.json`, key map & config reconciliation | `src/formats/hf_config.h`, `src/formats/hf_config/**` | Format loaders, backends |
 | Shared safetensors shard mmap & container helpers | `SafetensorsHfArchive` (`src/formats/safetensors_hf.{h,cpp}`) | Per-format loaders |
-| Format-specific checkpoint loader | `src/formats/<fmt>_safetensors.{h,cpp}` (or `src/formats/<fmt>_store.{h,cpp}`) | `gguf.*`, `safetensors_hf.*`, other loaders |
+| Format-specific checkpoint loader | `src/formats/<fmt>_safetensors.{h,cpp}` (or `src/formats/<fmt>_store.{h,cpp}`) | `gguf.h`, `src/formats/gguf/**`, `safetensors_hf.*`, other loaders |
 | Plane span/slice math & CPU quant oracle | `src/quant/quant_format.{h,cpp}` (or `src/quant/quant_<fmt>.cpp`) | `backend_cpu.cpp`, `model_weight_manifest.cpp` |
 | Metal 3.1 kernels & shared MSL helpers | `kernels/metal/quant/quant_<fmt>.metal`, `metal_common.metal`, `metal_mma.metal` | `metal_ops.metal`, other `quant_*.metal` |
 | Metal 4 `mpp::tensor_ops` kernels & shared MPP scaffold | `kernels/metal4/quant/metal4_quant_<fmt>.metal`, `metal4_mpp.metal` (root TU `metal4_ops.metal`; wired via `CINDER_METAL4_KERNEL_SRCS`) | `metal4_ops.metal`, `metal4_mpp.metal`, other `metal4_quant_*.metal` |

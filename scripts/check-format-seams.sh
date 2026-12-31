@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import fnmatch
 import pathlib
+import posixpath
 import re
 import sys
 import tempfile
@@ -295,6 +296,37 @@ def is_weight_format_allowed(relpath: str) -> bool:
     return False
 
 
+def check_loader_internal_header_isolation(root: pathlib.Path) -> list[str]:
+    """Rule 4 incoming boundary check: block cross-module includes of
+    src/formats/{gguf,hf_config}/** headers from outside their owning directories."""
+    errs: list[str] = []
+    source_exts = {".h", ".hpp", ".c", ".cc", ".cpp", ".m", ".mm"}
+    dir_boundaries = (
+        ("src/formats/gguf/", ["formats/gguf/*", "gguf/internal/*", "gguf_internal.h"]),
+        (
+            "src/formats/hf_config/",
+            ["formats/hf_config/*", "hf_config/internal/*", "hf_config_internal.h"],
+        ),
+    )
+    for top in ("src", "apps"):
+        tpath = root / top
+        if not tpath.is_dir():
+            continue
+        for path in sorted(p for p in tpath.rglob("*") if p.is_file() and p.suffix in source_exts):
+            rel = path.relative_to(root).as_posix()
+            forbidden: list[str] = []
+            for own_prefix, patterns in dir_boundaries:
+                if not rel.startswith(own_prefix):
+                    forbidden.extend(patterns)
+            if forbidden:
+                errs.extend(
+                    check_forbidden_includes(
+                        rel, path.read_text(encoding="utf-8"), forbidden, set()
+                    )
+                )
+    return errs
+
+
 def check_loader_dir_isolation(root: pathlib.Path) -> list[str]:
     """Rule 4 directory checks for split src/formats/gguf/** and src/formats/hf_config/**."""
     errs: list[str] = []
@@ -317,6 +349,7 @@ def check_loader_dir_isolation(root: pathlib.Path) -> list[str]:
             errs.extend(
                 check_forbidden_includes(rel, path.read_text(encoding="utf-8"), forbidden, set())
             )
+    errs.extend(check_loader_internal_header_isolation(root))
     return errs
 
 
@@ -341,11 +374,20 @@ def check_forbidden_includes(
         if not m:
             continue
         hdr = m.group(1).strip()
-        base = pathlib.PurePosixPath(hdr).name
+        hdr_norm = posixpath.normpath(hdr.replace("\\", "/"))
+        if hdr_norm.startswith("./"):
+            hdr_norm = hdr_norm[2:]
+        base = pathlib.PurePosixPath(hdr_norm).name
         if base in allowed:
             continue
         for bad in forbidden:
-            if fnmatch.fnmatchcase(base, bad):
+            if "/" in bad:
+                matched = fnmatch.fnmatchcase(hdr_norm, bad) or fnmatch.fnmatchcase(
+                    hdr_norm, "*/" + bad
+                )
+            else:
+                matched = fnmatch.fnmatchcase(base, bad)
+            if matched:
                 errs.append(f'{relpath}:{ln}: forbidden cross-module include "{hdr}"')
                 break
     return errs
@@ -1113,6 +1155,24 @@ def run_self_tests() -> None:
         bad_hf_hdr.write_text('#include "formats/mlx_safetensors.h"\n', encoding="utf-8")
         errs = check_loader_dir_isolation(root)
         assert len(errs) == 1 and "bad_hf_hdr.h" in errs[0], errs
+        bad_hf_hdr.unlink()
+
+        # Incoming internal-header boundary checks across src/ and apps/.
+        for bad_rel, inc_line in (
+            ("src/formats/hf_config/bad_in.cpp", '#include "formats/gguf/internal/gguf_internal.h"\n'),
+            ("src/formats/safetensors_hf.cpp", '#include "formats/gguf/internal/gguf_internal.h"\n'),
+            ("src/formats/gguf.h", '#include "formats/gguf/internal/gguf_internal.h"\n'),
+            ("src/formats/gguf/bad_in.cpp", '#include "formats/hf_config/internal/hf_config_internal.h"\n'),
+            ("src/formats/model_store.cpp", '#include "formats/hf_config/internal/hf_config_internal.h"\n'),
+            ("src/formats/hf_config/bad_rel.cpp", '#include "../gguf/internal/other.h"\n'),
+            ("apps/cinder/bad_app.cpp", '#include "formats/gguf/internal/gguf_internal.h"\n'),
+        ):
+            bad_path = root / bad_rel
+            bad_path.parent.mkdir(parents=True, exist_ok=True)
+            bad_path.write_text(inc_line, encoding="utf-8")
+            errs = check_loader_dir_isolation(root)
+            assert len(errs) == 1 and bad_rel in errs[0], (bad_rel, errs)
+            bad_path.unlink()
 
     # 6. Metal 4 companion seam + shared matrix-core primitive owners (temp-tree fixtures).
     assert check_forbidden_includes(
