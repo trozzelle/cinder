@@ -699,6 +699,29 @@ def check_kernel_modularity(relpath: str, src: str, pat: re.Pattern, reason: str
     ]
 
 
+def check_ggml_mlx_isolation(root: pathlib.Path) -> list[str]:
+    """Rule 5 GGML <-> MLX isolation across quant_ggml* and ggml_decode_* modules."""
+    errs: list[str] = []
+    for sub, ext in (("metal", ".metal"), ("hip", ".hip")):
+        qdir = root / "kernels" / sub / "quant"
+        if not qdir.is_dir():
+            continue
+        paths = sorted(
+            {*qdir.glob(f"quant_ggml*{ext}"), *qdir.glob(f"ggml_decode_*{ext}")}
+        )
+        for path in paths:
+            rel = path.relative_to(root).as_posix()
+            errs.extend(
+                check_kernel_modularity(
+                    rel,
+                    path.read_text(encoding="utf-8"),
+                    MLX_IN_GGML_PAT,
+                    "MLX kernel leaked into quant_ggml",
+                )
+            )
+    return errs
+
+
 def check_shared_kernel_primitives(root: pathlib.Path) -> list[str]:
     """ADR 0002 Invariant 7: shared helpers live only in their owner files.
 
@@ -947,11 +970,8 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
             )
 
     for rel in ("kernels/metal/quant/quant_ggml.metal", "kernels/hip/quant/quant_ggml.hip"):
-        src = read_rel(rel)
-        if src:
-            errors.extend(
-                check_kernel_modularity(rel, src, MLX_IN_GGML_PAT, "MLX kernel leaked into quant_ggml")
-            )
+        read_rel(rel)
+    errors.extend(check_ggml_mlx_isolation(root))
 
     for rel in ("kernels/metal/quant/quant_mlx.metal", "kernels/hip/quant/quant_mlx.hip"):
         src = read_rel(rel)
@@ -1086,6 +1106,25 @@ def run_self_tests() -> None:
     assert check_kernel_modularity("k.metal", "// matmul_mlx_q4_g64\n", CORE_QUANT_PAT, "x") == []
     assert len(check_kernel_modularity("k.metal", "kernel void matmul_fp8_e4m3() {}\nkernel void moe_gate_up_swiglu_awq() {}\nkernel void embed_lookup_exl3() {}\nkernel void matmul_fitq_gemv() {}\n", CORE_QUANT_PAT, "x")) == 4
     assert len(check_kernel_modularity("quant_ggml.hip", "void matmul_mlx_q4_g64() {}\nvoid moe_gate_up_swiglu_mlx_q4_g64() {}\nvoid embed_lookup_mlx() {}\n", MLX_IN_GGML_PAT, "x")) == 3
+    with tempfile.TemporaryDirectory() as td:
+        qroot = pathlib.Path(td)
+        _write_tree(
+            qroot,
+            {
+                "kernels/metal/quant/quant_ggml.metal": "inline void ok() {}\n",
+                "kernels/metal/quant/quant_ggml_gemv.metal": "kernel void matmul_mlx_q4_g64() {}\n",
+                "kernels/metal/quant/ggml_decode_blocks.metal": "inline void embed_lookup_mlx() {}\n",
+                "kernels/hip/quant/quant_ggml.hip": "__device__ void ok() {}\n",
+                "kernels/hip/quant/quant_ggml_gemv.hip": "__global__ void moe_gate_up_swiglu_mlx_q4_g64() {}\n",
+                "kernels/hip/quant/ggml_decode_super.hip": "__global__ void matmul_mlx_q8_g32() {}\n",
+            },
+        )
+        ggml_errs = check_ggml_mlx_isolation(qroot)
+        assert len(ggml_errs) == 4, ggml_errs
+        assert any("quant_ggml_gemv.metal" in e for e in ggml_errs)
+        assert any("ggml_decode_blocks.metal" in e for e in ggml_errs)
+        assert any("quant_ggml_gemv.hip" in e for e in ggml_errs)
+        assert any("ggml_decode_super.hip" in e for e in ggml_errs)
     assert len(check_kernel_modularity("quant_mlx.hip", "void matmul_q4_k() {}\nvoid moe_gate_up_swiglu_q4_0() {}\nvoid embed_lookup() {}\n", GGML_IN_MLX_PAT, "x")) == 3
     assert check_kernel_modularity("quant_mlx.hip", "void embed_lookup_mlx() {}\n", GGML_IN_MLX_PAT, "x") == []
     assert extract_local_quoted_includes(
