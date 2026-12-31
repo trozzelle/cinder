@@ -4,7 +4,7 @@ Cinder Scope is the built-in mechanistic interpretability, live telemetry, and a
 
 ## Architecture Overview
 
-Cinder Scope comprises four tightly integrated native components inside `engine/` and `src/cli/`:
+Cinder Scope comprises four tightly integrated native components across `src/scope/`, `src/server/`, and `src/cli/`:
 
 - **Live Telemetry & HTTP/SSE Router (`ScopeServer` & `ScopeLiveHub`):** Embedded inside `cinder-serve`, exposing the loopback-only `/scope/api/*` HTTP and Server-Sent Events (SSE) API, attaching per-request `ScopePlan` capture/intervention hooks across `/v1/chat/completions`, `/v1/completions`, `/v1/messages`, and `/v1/responses`, and fanning out token-level telemetry to CLI clients or optional companion UIs such as `omp-metalscope`.
 - **Persistent Store (`ScopeStore`):** SQLite3 WAL database (`scope.sqlite3`) paired with a bounded async writer thread (`64` pending trace limit), binary MoE expert routing slabs, Accelerate `dsyevr_` spectral 2D expert grids, checkpoint aliasing (`linked_to`), atomic artifact storage, and a read-only `~/.metalscope/` importer.

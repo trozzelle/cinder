@@ -58,7 +58,7 @@ All low-level AMD RDNA 4 driver, `TinyGPU.app` (`org.tinygrad.tinygpu.driver2`) 
 Cinder interacts with `macrdna` through three narrow seams:
 
 1. **Zero-copy Metal ↔ R9700 fabric (`<macrdna/metal.h>`, `libmacrdna_metal.dylib`):** Wraps `16 KiB`-aligned `MAP_SHARED` DART GTT slabs into zero-copy `MTLBuffer`s and provides the cross-GPU handoff ring used by dual-GPU topologies.
-2. **HIP 7 runtime (`libamdhip64.dylib` + `macrdna-hipcc`):** Dynamically loaded by `engine/backend_hip.cpp` at runtime for R9700 `gfx1201` execution (`r9700_ops.hsaco`).
+2. **HIP 7 runtime (`libamdhip64.dylib` + `macrdna-hipcc`):** Dynamically loaded by `src/backend/hip/hip_runtime.cpp` at runtime for R9700 `gfx1201` execution (`r9700_ops.hsaco`).
 3. **Daemon telemetry (`macrdna-stat --json`):** Queried by `cinder` CLI commands (`doctor`, `serve`, `infer`, `chat`, `scope --standalone`, `service`) and `tools/cinder_dock_agent.py` over `$MACRDNA_SOCKET` (default `/tmp/macrdnad.sock`).
 
 ### Operational Safety Notes

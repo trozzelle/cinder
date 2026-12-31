@@ -210,7 +210,7 @@ FORMAT_ALL ?= 0
 
 LINT_SH_FILES := install.sh $(sort $(wildcard scripts/*.sh tests/*.sh tests/*/*.sh))
 LINT_PY_FILES := $(sort $(wildcard tools/*.py tests/*.py tests/*/*.py tests/*/*/*.py))
-FORMAT_CPP_PATHSPEC := apps src tests ':(exclude)third_party'
+FORMAT_CPP_PATHSPEC := apps include src tests ':(exclude)third_party'
 FORMAT_CPP_EXTS := c,h,cpp,hpp,cc,mm,m
 FORMAT_CPP_REGEX := \.(c|h|cpp|hpp|cc|mm|m)$$
 
@@ -275,3 +275,4 @@ format-check:
 
 clean:
 	rm -rf build
+	@if [ -L compile_commands.json ]; then rm -f compile_commands.json; fi

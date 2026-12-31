@@ -384,6 +384,24 @@ class CheckArchitectureTest(unittest.TestCase):
                 bad.stderr,
             )
 
+    def test_legacy_engine_dir_and_include_loc_ceiling(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_minimal_repo(pathlib.Path(td))
+            (repo / "include" / "cinder").mkdir(parents=True)
+            (repo / "include" / "cinder" / "version.h").write_text(
+                "#define CINDER_API_VERSION_MAJOR 0\n", encoding="utf-8"
+            )
+            self.assertEqual(run_checker(repo).returncode, 0)
+
+            (repo / "include" / "cinder" / "too_big.h").write_text(
+                "// line\n" * 801, encoding="utf-8"
+            )
+            (repo / "engine").mkdir()
+            res = run_checker(repo)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("legacy top-level engine/ directory", res.stderr)
+            self.assertIn("include/cinder/too_big.h", res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
