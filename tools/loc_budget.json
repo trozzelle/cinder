@@ -26,7 +26,6 @@
     "src/backend/common/backend.h": 1046,
     "src/backend/common/backend_state_coordinator.cpp": 1569,
     "src/backend/common/kv_block_pool.cpp": 1136,
-    "src/backend/hip/backend_hip.cpp": 14999,
     "src/backend/hip/hip_runtime.cpp": 1043,
     "src/backend/hip/quant/hip_quant_exl3.cpp": 985,
     "src/backend/hip/quant/hip_quant_fitq.cpp": 1184,

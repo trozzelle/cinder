@@ -134,16 +134,9 @@ add_dependencies(cinder_backend_metal cinder_metal_embed)
 target_include_directories(cinder_backend_metal PUBLIC "${CINDER_GENERATED_INC_DIR}" "${CMAKE_SOURCE_DIR}/kernels")
 target_link_libraries(cinder_backend_metal PUBLIC cinder_backend_common "-framework Metal" "-framework Foundation")
 
+include(src/backend/hip/sources.cmake)
 add_library(cinder_backend_hip STATIC
-  src/backend/hip/backend_hip.cpp
-  src/backend/hip/hip_runtime.cpp
-  src/backend/hip/hip_graph_cache.cpp
-  src/backend/hip/sidecar_hip.cpp
-  src/backend/hip/quant/hip_quant_ops.cpp
-  src/backend/hip/quant/hip_quant_awq_gptq.cpp
-  src/backend/hip/quant/hip_quant_exl3.cpp
-  src/backend/hip/quant/hip_quant_fitq.cpp
-  src/backend/hip/quant/hip_quant_fp4.cpp
+  ${CINDER_BACKEND_HIP_SRCS}
 )
 target_link_libraries(cinder_backend_hip PUBLIC cinder_backend_common ${CMAKE_DL_LIBS})
 
