@@ -77,9 +77,14 @@ add_library(cinder_formats STATIC
 target_link_libraries(cinder_formats PUBLIC cinder_quant)
 
 # L2T: src/text
+include(src/text/grammar/sources.cmake)
+include(src/text/jinja/sources.cmake)
 add_library(cinder_text STATIC
-  src/text/encoder_tokenizer.cpp src/text/grammar.cpp src/text/grammar_gbnf.cpp
-  src/text/jinja.cpp src/text/prediction_cursor.cpp src/text/sampling.cpp
+  src/text/encoder_tokenizer.cpp
+  ${CINDER_GRAMMAR_SRCS}
+  src/text/grammar_gbnf.cpp
+  ${CINDER_JINJA_SRCS}
+  src/text/prediction_cursor.cpp src/text/sampling.cpp
   src/text/thinking_budget.cpp src/text/tokenizer.cpp src/text/tool_call.cpp
   src/text/tool_call_grammar.cpp
 )

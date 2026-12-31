@@ -1,10 +1,12 @@
 # CMake test and fuzz target definitions (ADR 0006 mirrored tests/ tree).
 
 if(CINDER_ENABLE_FUZZ)
+  include("${CMAKE_SOURCE_DIR}/src/text/jinja/sources.cmake")
+  include("${CMAKE_SOURCE_DIR}/src/text/grammar/sources.cmake")
   cinder_add_fuzz_target(NAME fuzz_json SRCS fuzz/fuzz_json.cpp ../src/base/json.cpp)
   cinder_add_fuzz_target(NAME fuzz_toml SRCS fuzz/fuzz_toml.cpp ../src/cli/cinder_toml.cpp)
-  cinder_add_fuzz_target(NAME fuzz_jinja SRCS fuzz/fuzz_jinja.cpp ../src/text/jinja.cpp ../src/base/json.cpp)
-  cinder_add_fuzz_target(NAME fuzz_grammar SRCS fuzz/fuzz_grammar.cpp ../src/text/grammar.cpp ../src/base/json.cpp)
+  cinder_add_fuzz_target(NAME fuzz_jinja SRCS fuzz/fuzz_jinja.cpp ${CINDER_JINJA_SRCS} ../src/base/json.cpp)
+  cinder_add_fuzz_target(NAME fuzz_grammar SRCS fuzz/fuzz_grammar.cpp ${CINDER_GRAMMAR_SRCS} ../src/base/json.cpp)
   return()
 endif()
 
