@@ -125,16 +125,9 @@ if(APPLE)
   target_link_libraries(cinder_backend_cpu PUBLIC "-framework Accelerate")
 endif()
 
+include(src/backend/metal/sources.cmake)
 add_library(cinder_backend_metal STATIC
-  src/backend/metal/backend_metal.mm
-  src/backend/metal/metal_runtime.mm
-  src/backend/metal/metal_residency.mm
-  src/backend/metal/sidecar_metal.mm
-  src/backend/metal/quant/metal_quant_ops.mm
-  src/backend/metal/quant/metal_quant_awq_gptq.mm
-  src/backend/metal/quant/metal_quant_exl3.mm
-  src/backend/metal/quant/metal_quant_fitq.mm
-  src/backend/metal/quant/metal_quant_fp4.mm
+  ${CINDER_BACKEND_METAL_SRCS}
 )
 cinder_configure_objcxx(cinder_backend_metal)
 add_dependencies(cinder_backend_metal cinder_metal_embed)
