@@ -580,10 +580,13 @@ def check_option_schema_dups(
 def check_no_duplicate_placement_solver(root: pathlib.Path) -> list[str]:
     errs: list[str] = []
     pat = re.compile(r"\bresolve_(?:split_layer|prefill_accel_split_layer|hip_experts)\b")
-    for rel in ("src/runtime/scheduler/scheduler.h", "src/runtime/scheduler/scheduler.cpp"):
-        p = root / rel
-        if not p.is_file():
+    sched_dir = root / "src/runtime/scheduler"
+    if not sched_dir.is_dir():
+        return errs
+    for p in sorted(sched_dir.rglob("*")):
+        if not p.is_file() or p.suffix not in (".h", ".cpp"):
             continue
+        rel = p.relative_to(root).as_posix()
         code = strip_c_comments(p.read_text(encoding="utf-8"))
         for ln, txt in find_line_matches(code, pat):
             errs.append(
@@ -1191,6 +1194,15 @@ def run_self_tests() -> None:
         )
     )
     assert len(errs) == 3 and "resolve_split_layer" in errs[0], errs
+    errs = check_all(
+        with_file(
+            "src/runtime/scheduler/scheduler_placement.cpp",
+            "uint32_t resolve_split_layer() { return 1; }\n"
+            "uint32_t resolve_prefill_accel_split_layer() { return 1; }\n"
+            "uint32_t resolve_hip_experts() { return 1; }\n",
+        )
+    )
+    assert len(errs) == 3 and "scheduler_placement.cpp" in errs[0], errs
 
     # 4. Mirrored router drafter sizing rejected.
     errs = check_all(with_pool("uint64_t estimate_router_dflash2_bytes() { return 0; }\n"))

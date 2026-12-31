@@ -116,8 +116,6 @@
     "src/runtime/cache/kv_swap_store.cpp": 1127,
     "src/runtime/cache/prefix_cache.cpp": 830,
     "src/runtime/cache/prefix_disk_store.cpp": 1213,
-    "src/runtime/scheduler/scheduler.cpp": 4220,
-    "src/runtime/scheduler/scheduler_exec.cpp": 7179,
     "src/runtime/scheduler/scheduler_topology.cpp": 3411,
     "src/scope/scope_fit.cpp": 1913,
     "src/scope/scope_jobs.cpp": 1472,

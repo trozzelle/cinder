@@ -362,6 +362,20 @@ def check_scheduler_total_nbytes(relpath: str, src: str) -> list[str]:
     ]
 
 
+def check_scheduler_dir_total_nbytes(root: pathlib.Path) -> list[str]:
+    errs: list[str] = []
+    sched_dir = root / "src/runtime/scheduler"
+    if not sched_dir.is_dir():
+        return errs
+    for path in sorted(sched_dir.rglob("*")):
+        if path.is_file() and path.suffix in (".h", ".cpp"):
+            rel = path.relative_to(root).as_posix()
+            errs.extend(
+                check_scheduler_total_nbytes(rel, path.read_text(encoding="utf-8"))
+            )
+    return errs
+
+
 def check_forbidden_includes(
     relpath: str, src: str, forbidden: list[str], allow: set[str] | None = None
 ) -> list[str]:
@@ -863,9 +877,8 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
         errors.extend(check_no_legacy_mlx_ggml_refs(rel, path.read_text(encoding="utf-8")))
 
     # 3. Multi-plane VRAM/upload accounting must use TensorView::total_nbytes() / weight_plane_*_span().
+    errors.extend(check_scheduler_dir_total_nbytes(root))
     for rel in (
-        "src/runtime/scheduler/scheduler.cpp",
-        "src/runtime/scheduler/scheduler_exec.cpp",
         "src/backend/metal/backend_metal.mm",
         "src/backend/hip/backend_hip.cpp",
         "src/fit/model_fit.cpp",
@@ -1044,9 +1057,23 @@ def run_self_tests() -> None:
     assert check_no_legacy_mlx_ggml_refs("a.cpp", "// GgmlType::MLX_Q4_G32\n") == []
     assert len(check_no_legacy_mlx_ggml_refs("a.cpp", "auto t = GgmlType::MLX_Q4_G64;\n")) == 1
 
-    # 3. Multi-plane nbytes check.
+    # 3. Multi-plane nbytes check (including recursive scan of split scheduler/*.{h,cpp}).
     assert check_scheduler_total_nbytes("s.cpp", "bytes += tv.total_nbytes(); // not tv.nbytes\n") == []
     assert len(check_scheduler_total_nbytes("s.cpp", "bytes += tv.nbytes;\nfixed += emb->nbytes;\n")) == 2
+    with tempfile.TemporaryDirectory() as td:
+        sched_root = pathlib.Path(td)
+        _write_tree(
+            sched_root,
+            {
+                "src/runtime/scheduler/scheduler.cpp": "size_t x = tv.total_nbytes();\n",
+                "src/runtime/scheduler/internal/scheduler_impl.h": "size_t y = tv.total_nbytes();\n",
+            },
+        )
+        assert check_scheduler_dir_total_nbytes(sched_root) == []
+        bad_split = sched_root / "src/runtime/scheduler/scheduler_split_foo.cpp"
+        bad_split.write_text("size_t z = tv.nbytes;\n", encoding="utf-8")
+        errs = check_scheduler_dir_total_nbytes(sched_root)
+        assert len(errs) == 1 and "scheduler_split_foo.cpp" in errs[0], errs
 
     # 4. Cross-loader & cross-kernel include check (quotes, angle brackets, relative paths, own header allowlist).
     assert check_forbidden_includes("mlx_safetensors.cpp", '#include "mlx_safetensors.h"\n// #include <gguf.h>\n', ["gguf.h", "*_safetensors.h"], {"mlx_safetensors.h"}) == []
