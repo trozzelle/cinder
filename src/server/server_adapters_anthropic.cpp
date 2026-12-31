@@ -7,6 +7,7 @@
 #include "server/routes/server_anthropic.h"
 #include "server/routes/server_openai.h"
 #include "text/tool_call.h"
+#include <cerrno>
 #include <cstring>
 
 namespace cinder

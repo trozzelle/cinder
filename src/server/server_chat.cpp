@@ -5,9 +5,9 @@
 #include "base/log.h"
 #include "server/media_ingest.h"
 #include "server/routes/server_openai.h"
-#include "text/grammar_gbnf.h"
 #include "text/tool_call.h"
 #include <cstring>
+#include <ctime>
 
 namespace cinder
 {

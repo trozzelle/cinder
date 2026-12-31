@@ -16,6 +16,13 @@ namespace cinder
 {
 using namespace server_internal;
 
+/*
+ * Takes a lease on a resident engine: until it drops, the idle release leaves the engine loaded. With wake set (an
+ * inference request) an engine that is dormant, unloading or reloading is waited for, and a dormant one is woken, so
+ * the caller returns once the engine is Ready; the request also counts as activity for the idle clock. Without wake
+ * (a status poll) the lease fails unless the engine is resident, and does not count as activity. Fails as well when
+ * the engine will not become ready: the first load, a failed load, or a stopping server.
+ */
 bool CinderServer::acquire_engine_lease(EngineLease &lease, bool wake)
 {
 	/* Hold keep-awake across dormant model reloads and request-thread preprocessing (media decode,

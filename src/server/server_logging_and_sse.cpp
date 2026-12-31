@@ -3,10 +3,10 @@
  */
 #include "server/internal/server_impl.h"
 #include "base/log.h"
+#include "server/routes/server_anthropic.h"
 #include <cerrno>
 #include <cstdlib>
 #include <mutex>
-#include <poll.h>
 
 namespace cinder
 {

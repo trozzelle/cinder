@@ -5,6 +5,7 @@
 #include "base/log.h"
 #include "fit/model_fit.h"
 #include "runtime/cache/prefix_cache.h"
+#include <ctime>
 #include <sstream>
 
 namespace cinder

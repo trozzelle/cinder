@@ -4,6 +4,7 @@
 #include "server/internal/server_impl.h"
 #include "modalities/audio/audio_decode.h"
 #include "modalities/vision/vision_preprocess.h"
+#include "server/media_ingest.h"
 #include "server/routes/server_anthropic.h"
 #include "server/routes/server_ollama.h"
 #include "server/routes/server_openai.h"
@@ -11,6 +12,7 @@
 #include "text/sampling.h"
 #include "text/thinking_budget.h"
 #include "text/tool_call.h"
+#include <algorithm>
 #include <cctype>
 #include <cerrno>
 

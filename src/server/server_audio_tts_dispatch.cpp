@@ -10,7 +10,6 @@
 #include "server/routes/server_audio.h"
 #include <cerrno>
 #include <cstring>
-#include <poll.h>
 
 namespace cinder
 {

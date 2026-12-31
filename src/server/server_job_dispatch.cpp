@@ -6,7 +6,6 @@
 #include "base/log.h"
 #include <algorithm>
 #include <cerrno>
-#include <poll.h>
 
 namespace cinder
 {

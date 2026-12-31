@@ -6,6 +6,7 @@
 #include "runtime/cache/prefix_disk_store.h"
 #include "server/routes/server_ollama.h"
 #include "server/routes/server_openai.h"
+#include <algorithm>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>

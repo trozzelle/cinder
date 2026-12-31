@@ -12,7 +12,6 @@
 #include "modalities/stt/stt_engine.h"
 #include "modalities/tts/tts_engine.h"
 #include "scope/scope_server.h"
-#include "server/routes/server_anthropic.h"
 #include "server/routes/server_ollama.h"
 #include "server/routes/server_openai.h"
 #include "server/server.h"

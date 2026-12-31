@@ -5,6 +5,7 @@
 #include "base/log.h"
 #include "fit/model_fit.h"
 #include "server/routes/server_openai.h"
+#include <cerrno>
 
 namespace cinder
 {

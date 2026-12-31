@@ -5,7 +5,12 @@
 #include "fit/model_fit.h"
 #include "text/encoder_tokenizer.h"
 #include "server/routes/server_ollama.h"
+#include <algorithm>
+#include <cerrno>
+#include <cmath>
+#include <ctime>
 #include <filesystem>
+#include <sys/stat.h>
 
 namespace cinder
 {
