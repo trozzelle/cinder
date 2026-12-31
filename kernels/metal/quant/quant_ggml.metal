@@ -19,9 +19,9 @@
 /* 16 k-elements [16 * (t & 1), +16) of the BK = 32 step starting at k0. Rows  */
 /* >= n_valid and elements k >= K are zero filled. The same loader feeds the   */
 /* Metal 3.1 simdgroup_matrix kernels (_mma, LD = 36) and the Metal 4 MPP      */
-/* kernels (_mpp, LD = 32); the Metal 4 companion library defines              */
-/* CINDER_METAL4_COMPANION so only this loader is pulled in, not the scalar    */
-/* and simdgroup_matrix kernels below.                                         */
+/* kernels (_mpp, LD = 32); Metal 3.1 scalar and simdgroup_matrix kernels      */
+/* live in sibling quant_ggml_*.metal modules included only by metal_ops.metal */
+/* so metal4_quant_ggml.metal pulls in only the shared decoders and loader.    */
 /*                                                                            */
 /* Block types (Q4_0 .. IQ4_NL, K-quants) always have K a multiple of their    */
 /* block size, so a BK = 32 step never straddles a block; plain F32 / F16 /    */

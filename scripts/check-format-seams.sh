@@ -722,6 +722,91 @@ def check_ggml_mlx_isolation(root: pathlib.Path) -> list[str]:
     return errs
 
 
+def check_ggml_decode_seams(root: pathlib.Path, kernels_cmake_src: str) -> list[str]:
+    """Rule 5 isolation & CMake/umbrella wiring for ggml_decode_*.{metal,hip} helpers."""
+    errs: list[str] = []
+    kdir = root / "kernels"
+    if not kdir.is_dir():
+        return errs
+
+    cmake_metal = (
+        extract_cmake_kernel_items(kernels_cmake_src, "CINDER_METAL_KERNEL_SRCS")
+        if kernels_cmake_src
+        else set()
+    )
+    cmake_metal4 = (
+        extract_cmake_kernel_items(kernels_cmake_src, "CINDER_METAL4_KERNEL_SRCS")
+        if kernels_cmake_src
+        else set()
+    )
+    cmake_hip = (
+        extract_cmake_kernel_items(kernels_cmake_src, "CINDER_HIP_KERNEL_SRCS")
+        if kernels_cmake_src
+        else set()
+    )
+
+    metal_owner = kdir / "metal/quant/quant_ggml.metal"
+    metal_owner_incs = (
+        extract_local_quoted_includes(metal_owner.read_text(encoding="utf-8"))
+        if metal_owner.is_file()
+        else set()
+    )
+    has_metal4_ggml = (kdir / "metal4/quant/metal4_quant_ggml.metal").is_file()
+    for path in sorted(kdir.rglob("ggml_decode_*.metal")):
+        rel = path.relative_to(root).as_posix()
+        krel = path.relative_to(kdir).as_posix()
+        src = path.read_text(encoding="utf-8")
+        errs.extend(
+            check_forbidden_includes(
+                rel, src, ["quant_*.metal", "metal4_quant_*.metal", "ggml_decode_*.metal"]
+            )
+        )
+        if metal_owner.is_file() and krel not in metal_owner_incs:
+            errs.append(f"{rel}: not #included by kernels/metal/quant/quant_ggml.metal")
+        if kernels_cmake_src and rel not in cmake_metal:
+            errs.append(f"{rel}: missing from CINDER_METAL_KERNEL_SRCS in cmake/CinderKernels.cmake")
+        if kernels_cmake_src and has_metal4_ggml and rel not in cmake_metal4:
+            errs.append(f"{rel}: missing from CINDER_METAL4_KERNEL_SRCS in cmake/CinderKernels.cmake")
+
+    for path in sorted(kdir.rglob("*.metal")):
+        krel = path.relative_to(kdir).as_posix()
+        if krel == "metal/quant/quant_ggml.metal" or path.name.startswith("ggml_decode_"):
+            continue
+        rel = path.relative_to(root).as_posix()
+        errs.extend(
+            check_forbidden_includes(rel, path.read_text(encoding="utf-8"), ["ggml_decode_*.metal"])
+        )
+
+    hip_owner = kdir / "hip/quant/quant_ggml.hip"
+    hip_owner_incs = (
+        extract_local_quoted_includes(hip_owner.read_text(encoding="utf-8"))
+        if hip_owner.is_file()
+        else set()
+    )
+    for path in sorted(kdir.rglob("ggml_decode_*.hip")):
+        rel = path.relative_to(root).as_posix()
+        krel = path.relative_to(kdir).as_posix()
+        src = path.read_text(encoding="utf-8")
+        errs.extend(
+            check_forbidden_includes(rel, src, ["quant_*.hip", "ggml_decode_*.hip"])
+        )
+        if hip_owner.is_file() and krel not in hip_owner_incs:
+            errs.append(f"{rel}: not #included by kernels/hip/quant/quant_ggml.hip")
+        if kernels_cmake_src and rel not in cmake_hip:
+            errs.append(f"{rel}: missing from CINDER_HIP_KERNEL_SRCS in cmake/CinderKernels.cmake")
+
+    for path in sorted([*kdir.rglob("*.hip"), *kdir.rglob("*.cuh")]):
+        krel = path.relative_to(kdir).as_posix()
+        if krel == "hip/quant/quant_ggml.hip" or path.name.startswith("ggml_decode_"):
+            continue
+        rel = path.relative_to(root).as_posix()
+        errs.extend(
+            check_forbidden_includes(rel, path.read_text(encoding="utf-8"), ["ggml_decode_*.hip"])
+        )
+
+    return errs
+
+
 def check_shared_kernel_primitives(root: pathlib.Path) -> list[str]:
     """ADR 0002 Invariant 7: shared helpers live only in their owner files.
 
@@ -785,7 +870,7 @@ def check_shared_kernel_primitives(root: pathlib.Path) -> list[str]:
             if krel == oname or (krel, oname) in hip_paired:
                 continue
             errs.extend(check_no_duplicated_common_helpers(rel, src, fns, f"kernels/{oname}"))
-        if path.name.startswith("quant_") and path.suffix == ".hip":
+        if (path.name.startswith("quant_") or path.name.startswith("ggml_decode_")) and path.suffix == ".hip":
             errs.extend(check_no_raw_hip_shuffles(rel, src))
     return errs
 
@@ -841,7 +926,7 @@ def check_metal4_kernel_seams(root: pathlib.Path, kernels_cmake_src: str) -> lis
             check_forbidden_includes(
                 rel,
                 src,
-                [f"{METAL4_QUANT_PREFIX}*.metal", "quant_*.metal"],
+                [f"{METAL4_QUANT_PREFIX}*.metal", "quant_*.metal", "ggml_decode_*.metal"],
                 allow={path.name, f"quant_{fmt}.metal"},
             )
         )
@@ -1021,6 +1106,8 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
                 continue
             rel = path.relative_to(root).as_posix()
             errors.extend(check_forbidden_includes(rel, path.read_text(encoding="utf-8"), ["cuda_wmma.cuh"]))
+    errors.extend(check_ggml_decode_seams(root, kernels_cmake_src))
+
     # 6. Companion Metal 4 kernel seam (vacuous until metal4_ops.metal / metal4_quant_*.metal exist).
     errors.extend(check_metal4_kernel_seams(root, kernels_cmake_src))
 
@@ -1247,6 +1334,79 @@ def run_self_tests() -> None:
         ["gguf.h", "safetensors_hf.h", "*_safetensors.h", "fitq_store.h"],
         set(),
     )
+    # 5b. ggml_decode_*.{metal,hip} raw-shuffle, cross-include, and umbrella/CMake wiring self-tests.
+    with tempfile.TemporaryDirectory() as td:
+        droot = pathlib.Path(td)
+        cmake_ok = (
+            "set(CINDER_METAL_KERNEL_SRCS\n"
+            '  "${CINDER_KERNELS_DIR}/metal/quant/ggml_decode_blocks.metal"\n'
+            ")\n"
+            "set(CINDER_METAL4_KERNEL_SRCS\n"
+            '  "${CINDER_KERNELS_DIR}/metal/quant/ggml_decode_blocks.metal"\n'
+            ")\n"
+            "set(CINDER_HIP_KERNEL_SRCS\n"
+            '  "${CINDER_KERNELS_DIR}/hip/quant/ggml_decode_super.hip"\n'
+            ")\n"
+        )
+        _write_tree(
+            droot,
+            {
+                "kernels/metal/core/metal_common.metal": "inline float h_m() { return 0.0f; }\n",
+                "kernels/hip/core/hip_common.hip": "__device__ __forceinline__ float wave32_sum(float v) { return v; }\n",
+                "kernels/metal/quant/quant_ggml.metal": '#include "metal/quant/ggml_decode_blocks.metal"\n',
+                "kernels/metal/quant/ggml_decode_blocks.metal": "inline float dec_m() { return 0.0f; }\n",
+                "kernels/metal4/quant/metal4_quant_ggml.metal": '#include "metal/quant/quant_ggml.metal"\n',
+                "kernels/hip/quant/quant_ggml.hip": '#include "hip/quant/ggml_decode_super.hip"\n',
+                "kernels/hip/quant/ggml_decode_super.hip": "__device__ inline float dec_h(float v) { return wave32_sum(v); }\n",
+            },
+        )
+        assert check_ggml_decode_seams(droot, cmake_ok) == []
+        assert check_shared_kernel_primitives(droot) == []
+
+        # Raw HIP shuffle inside ggml_decode_*.hip must fail.
+        (droot / "kernels/hip/quant/ggml_decode_super.hip").write_text(
+            "__device__ inline float dec_h(float v) { return __shfl_down(v, 16, 32); }\n",
+            encoding="utf-8",
+        )
+        errs = check_shared_kernel_primitives(droot)
+        assert len(errs) == 1 and "ggml_decode_super.hip" in errs[0], errs
+        (droot / "kernels/hip/quant/ggml_decode_super.hip").write_text(
+            "__device__ inline float dec_h(float v) { return wave32_sum(v); }\n",
+            encoding="utf-8",
+        )
+
+        # Missing from quant_ggml.{metal,hip} or CMake lists must fail.
+        assert any(
+            "ggml_decode_blocks.metal" in e and "CINDER_METAL_KERNEL_SRCS" in e
+            for e in check_ggml_decode_seams(droot, cmake_ok.replace("CINDER_METAL_KERNEL_SRCS", "OTHER_VAR"))
+        )
+        assert any(
+            "ggml_decode_blocks.metal" in e and "CINDER_METAL4_KERNEL_SRCS" in e
+            for e in check_ggml_decode_seams(droot, cmake_ok.replace("CINDER_METAL4_KERNEL_SRCS", "OTHER_VAR"))
+        )
+        assert any(
+            "ggml_decode_super.hip" in e and "CINDER_HIP_KERNEL_SRCS" in e
+            for e in check_ggml_decode_seams(droot, cmake_ok.replace("CINDER_HIP_KERNEL_SRCS", "OTHER_VAR"))
+        )
+        (droot / "kernels/metal/quant/quant_ggml.metal").write_text("// empty\n", encoding="utf-8")
+        assert any("not #included by kernels/metal/quant/quant_ggml.metal" in e for e in check_ggml_decode_seams(droot, cmake_ok))
+        (droot / "kernels/metal/quant/quant_ggml.metal").write_text('#include "metal/quant/ggml_decode_blocks.metal"\n', encoding="utf-8")
+
+        # Forbidden incoming include from sibling quant file must fail.
+        bad_mlx = droot / "kernels/metal/quant/quant_mlx.metal"
+        bad_mlx.write_text('#include "metal/quant/ggml_decode_blocks.metal"\n', encoding="utf-8")
+        assert any("quant_mlx.metal" in e for e in check_ggml_decode_seams(droot, cmake_ok))
+        bad_mlx.unlink()
+
+        bad_hip_mlx = droot / "kernels/hip/quant/quant_mlx.hip"
+        bad_hip_mlx.write_text('#include "hip/quant/ggml_decode_super.hip"\n', encoding="utf-8")
+        assert any("quant_mlx.hip" in e for e in check_ggml_decode_seams(droot, cmake_ok))
+        bad_hip_mlx.unlink()
+
+        # Forbidden outgoing include from ggml_decode_*.metal must fail.
+        (droot / "kernels/metal/quant/ggml_decode_blocks.metal").write_text('#include "metal/quant/quant_mlx.metal"\n', encoding="utf-8")
+        assert any("ggml_decode_blocks.metal" in e for e in check_ggml_decode_seams(droot, cmake_ok))
+
     run_metal4_self_tests()
     run_cuda_self_tests()
 

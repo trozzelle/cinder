@@ -25,7 +25,6 @@ using namespace metal;
 #include "metal/core/metal_common.metal"
 #include "metal/core/metal_mma.metal"
 #include "metal/quant/quant_ggml.metal"
-#include "metal/quant/quant_ggml.metal"
 #include "metal/quant/quant_ggml_dot.metal"
 #include "metal/quant/quant_ggml_dot_super.metal"
 #include "metal/quant/quant_ggml_embed.metal"
