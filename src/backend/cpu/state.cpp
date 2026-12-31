@@ -4,7 +4,9 @@
 #include "backend/cpu/internal/cpu_backend_impl.h"
 #include "backend/common/backend.h"
 #include "backend/common/backend_state_coordinator.h"
+#include "backend/common/kv_block_pool.h"
 #include "backend/cpu/internal/cpu_math_helpers.h"
+#include "core/kv_types.h"
 #include "core/model_config.h"
 #include "core/rope_math.h"
 
@@ -15,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <new>
 #include <utility>
 #include <vector>
 

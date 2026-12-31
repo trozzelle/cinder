@@ -2,9 +2,10 @@
  * Cinder: backend/cpu/layer_load.cpp
  */
 #include "backend/cpu/internal/cpu_backend_impl.h"
-#include "backend/common/backend_state_coordinator.h"
 #include "backend/cpu/internal/cpu_math_helpers.h"
+#include "core/kv_types.h"
 #include "core/model_config.h"
+#include "formats/model_store.h"
 #include "formats/model_weight_manifest.h"
 #include "quant/ggml_dequant.h"
 

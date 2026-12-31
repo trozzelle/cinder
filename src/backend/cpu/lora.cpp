@@ -2,10 +2,12 @@
  * Cinder: backend/cpu/lora.cpp
  */
 #include "backend/cpu/internal/cpu_backend_impl.h"
-#include "backend/common/backend.h"
+#include "core/lora_types.h"
 #include "core/model_config.h"
+#include "formats/lora.h"
 #include "quant/ggml_dequant.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstddef>

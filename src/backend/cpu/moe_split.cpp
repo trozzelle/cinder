@@ -3,7 +3,9 @@
  */
 #include "backend/cpu/internal/cpu_backend_impl.h"
 #include "backend/common/backend.h"
+#include "backend/common/backend_state_coordinator.h"
 #include "backend/cpu/internal/cpu_math_helpers.h"
+#include "core/model_config.h"
 
 #include <macrdna/metal.h>
 

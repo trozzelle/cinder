@@ -3,9 +3,11 @@
  */
 #include "backend/cpu/internal/cpu_backend_impl.h"
 #include "backend/cpu/internal/cpu_math_helpers.h"
+#include "base/cpu_parallel.h"
 #include "core/model_config.h"
 #include "core/rope_math.h"
 #include "formats/encoder_model.h"
+#include "formats/lora.h"
 #include "quant/ggml_dequant.h"
 #include "quant/quant_format.h"
 

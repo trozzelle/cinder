@@ -2,7 +2,6 @@
  * Cinder: backend/cpu/sidecar.cpp
  */
 #include "backend/cpu/internal/cpu_backend_impl.h"
-#include "backend/common/backend.h"
 #include "backend/common/sidecar_host.h"
 #include "core/model_config.h"
 #include "formats/dflash2_model.h"

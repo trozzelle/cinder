@@ -8,12 +8,22 @@
 #define CINDER_BACKEND_CPU_INTERNAL_CPU_BACKEND_IMPL_H
 
 #include "backend/common/backend.h"
+#include "backend/common/backend_capabilities.h"
 #include "backend/common/backend_state_coordinator.h"
+#include "backend/common/kv_block_pool.h"
 #include "backend/common/sidecar_host.h"
 #include "base/cpu_parallel.h"
+#include "core/engine_options.h"
+#include "core/kv_types.h"
+#include "core/lora_types.h"
 #include "core/model_config.h"
 #include "core/scope_types.h"
+#include "formats/lora.h"
+#include "formats/model_store.h"
 #include "formats/model_weight_manifest.h"
+#include "quant/quant_format.h"
+
+#include <macrdna/metal.h>
 
 #include <cstddef>
 #include <cstdint>

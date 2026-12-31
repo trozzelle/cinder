@@ -5,8 +5,10 @@
 #include "backend/common/backend_state_coordinator.h"
 #include "backend/cpu/internal/cpu_math_helpers.h"
 #include "core/glm5_model.h"
+#include "core/kv_types.h"
 #include "core/mla_model.h"
 #include "core/model_config.h"
+#include "formats/model_store.h"
 #include "formats/model_weight_manifest.h"
 
 #include <cerrno>

@@ -2,7 +2,10 @@
  * Cinder: backend/cpu/attention_paged.cpp
  */
 #include "backend/cpu/internal/cpu_backend_impl.h"
+#include "backend/common/kv_block_pool.h"
 #include "backend/cpu/internal/cpu_math_helpers.h"
+#include "core/kv_types.h"
+#include "core/model_config.h"
 
 #include <algorithm>
 #include <cerrno>

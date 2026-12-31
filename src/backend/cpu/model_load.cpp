@@ -3,11 +3,13 @@
  */
 #include "backend/cpu/internal/cpu_backend_impl.h"
 #include "backend/common/backend.h"
+#include "backend/common/backend_state_coordinator.h"
 #include "backend/cpu/internal/cpu_math_helpers.h"
 #include "core/mla_model.h"
 #include "core/model_config.h"
 #include "core/rope_math.h"
 #include "fit/model_memory_geometry.h"
+#include "formats/model_store.h"
 #include "formats/model_weight_manifest.h"
 #include "quant/quant_format.h"
 
