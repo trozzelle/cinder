@@ -13,7 +13,7 @@ import sys
 MAX_NEW_FILE_LOC = 800
 MAX_ROOT_AGENTS_BYTES = 16384
 
-SOURCE_ROOTS = ("engine", "src", "kernels", "apps", "tests")
+SOURCE_ROOTS = ("include", "src", "kernels", "apps", "tests")
 TRACKED_EXTS = frozenset(
     {".h", ".hpp", ".c", ".cc", ".cpp", ".m", ".mm", ".metal", ".hip", ".cu", ".cuh"}
 )
@@ -487,11 +487,19 @@ def check_agent_docs(repo_root: pathlib.Path, errors: list[str]) -> None:
                 )
 
 
+def check_no_legacy_engine_dir(repo_root: pathlib.Path, errors: list[str]) -> None:
+    if (repo_root / "engine").exists():
+        errors.append(
+            "legacy top-level engine/ directory must not be re-introduced (ADR 0006)"
+        )
+
+
 def run_checks(
     repo_root: pathlib.Path, *, strict_budget: bool = False
 ) -> tuple[list[str], list[str]]:
     errors: list[str] = []
     warnings: list[str] = []
+    check_no_legacy_engine_dir(repo_root, errors)
     check_loc_ratchet(repo_root, errors, warnings)
     check_src_dag_and_zero_gpu(repo_root, errors)
     check_agent_docs(repo_root, errors)

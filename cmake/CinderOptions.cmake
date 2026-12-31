@@ -33,6 +33,24 @@ option(CINDER_ENABLE_FUZZ "Build zero-GPU fuzz targets only (Linux/macOS)" OFF)
 option(CINDER_ENABLE_COVERAGE "Enable LLVM source-based coverage" OFF)
 option(CINDER_STAGE_RELEASE_ARTIFACTS "Copy release binaries to repo build/ for install-prefix.sh compatibility" OFF)
 option(CINDER_STAGE_KERNELS "Copy compiled GPU kernels to repo build/engine/ for in-tree runtime/test discovery" ON)
+option(CINDER_LINK_COMPILE_COMMANDS "Create repo-root compile_commands.json symlink to active build preset" ON)
+
+if(CMAKE_EXPORT_COMPILE_COMMANDS AND CINDER_LINK_COMPILE_COMMANDS)
+  if(NOT "${CMAKE_BINARY_DIR}" STREQUAL "${CMAKE_SOURCE_DIR}")
+    set(_cinder_cc_link "${CMAKE_SOURCE_DIR}/compile_commands.json")
+    if(IS_SYMLINK "${_cinder_cc_link}")
+      file(REMOVE "${_cinder_cc_link}")
+    endif()
+    if(NOT EXISTS "${_cinder_cc_link}")
+      file(CREATE_LINK
+        "${CMAKE_BINARY_DIR}/compile_commands.json"
+        "${_cinder_cc_link}"
+        SYMBOLIC
+        RESULT _cinder_cc_link_rc
+      )
+    endif()
+  endif()
+endif()
 set(CINDER_MACOS_MIN_VERSION "15.0" CACHE STRING "Minimum macOS deployment target")
 set(CINDER_CUDA_ARCH "auto" CACHE STRING "CUDA SM arch list for macnv-nvcc (auto or sm_86;...)")
 set(CINDER_FUZZ_SECONDS "10" CACHE STRING "Max seconds per libFuzzer target in CTest")

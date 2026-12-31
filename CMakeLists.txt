@@ -37,6 +37,10 @@ endfunction()
 # L0–L3 Zero-GPU Layered Static Libraries (ADR 0006: -Isrc ONLY, zero GPU/engine)
 # ---------------------------------------------------------------------------
 
+# Narrow public header seam (include/cinder/)
+add_library(cinder_public_headers INTERFACE)
+target_include_directories(cinder_public_headers INTERFACE "${CMAKE_SOURCE_DIR}/include")
+
 # L0: src/base
 add_library(cinder_base STATIC
   src/base/audio_encode_pcm.cpp src/base/gpu_watchdog.cpp src/base/http_multipart.cpp
@@ -44,7 +48,7 @@ add_library(cinder_base STATIC
   src/base/log.cpp src/base/net_socket.cpp src/base/ollama_protocol.cpp
 )
 target_include_directories(cinder_base PUBLIC "${CMAKE_SOURCE_DIR}/src")
-target_link_libraries(cinder_base PUBLIC cinder_common_cxx Threads::Threads)
+target_link_libraries(cinder_base PUBLIC cinder_common_cxx cinder_public_headers Threads::Threads)
 if(APPLE)
   target_link_libraries(cinder_base PUBLIC "-framework IOKit" "-framework CoreFoundation")
 endif()

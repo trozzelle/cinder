@@ -42,8 +42,9 @@ Libraries `L0`–`L3` (`base`, `core`, `quant`, `formats`, `text`, `fit`), `scop
 Splitting `backend_{hip,metal,cpu}`, `scheduler_exec`, and `server` MUST use private `internal/*_impl.h` class headers and out-of-line compilation units rather than per-op virtual dispatch.
 
 ### 5. Per-File LOC Ceiling & Monotonic Legacy Ratchet
-- Every new source, header, kernel, or test file under `engine/`, `src/`, `kernels/`, `apps/`, and `tests/` MUST remain `<= 800` LOC.
+- Every new source, header, kernel, or test file under `include/`, `src/`, `kernels/`, `apps/`, and `tests/` MUST remain `<= 800` LOC.
 - Legacy files exceeding `800` LOC are tracked in `tools/loc_budget.json`. Recorded ceilings may only decrease; increasing a budgeted file above its ceiling fails CI.
+- Re-introducing a legacy top-level `engine/` directory fails CI.
 
 ### 6. CMake + Ninja Build System with Thin `Makefile` Shim
 CMake + Ninja (`CMakeLists.txt`, `CMakePresets.json`, `cmake/*.cmake`) is the canonical build graph providing per-subsystem static libraries, `compile_commands.json`, and labeled CTest execution (`cpu`, `metal`, `hip`, `dual`, `contract`). A thin top-level `Makefile` shim preserves standard developer and CI commands (`make`, `make test-asan`, `make check-*-seams`, `make check-architecture`, `make install`, `make dist`).
@@ -54,7 +55,7 @@ CMake + Ninja (`CMakeLists.txt`, `CMakePresets.json`, `cmake/*.cmake`) is the ca
 
 `tools/check_architecture.py` (`make check-architecture`, invoked automatically by `make test-asan` and lint CI) mechanically verifies:
 1. Per-file `<= 800` LOC ceiling on unbudgeted files and non-increasing compliance with `tools/loc_budget.json`.
-2. Acyclic layer DAG and zero external includes of `*/internal/*` across `src/`.
+2. Acyclic layer DAG, absence of a legacy top-level `engine/` directory, and zero external includes of `*/internal/*` across `src/`.
 3. Zero-GPU include isolation across `src/{base,core,quant,formats,text,fit,cli}/` and `src/scope/store/`.
 4. Root `AGENTS.md` size `<= 16 KiB`, `CLAUDE.md` `@AGENTS.md` import, and valid relative repo links in `AGENTS.md` and `docs/adr/*.md`.
 
