@@ -500,6 +500,13 @@ void test_cpu_lora_rejects_malformed_payloads()
 	              !err.empty(),
 	      "LoRA truncated b_f16 must return -EINVAL");
 	err.clear();
+	{
+		LoraAdapter zero_out = make_adapter(4u, 4u * D, 0u, 1.0f);
+		zero_out.tensors[0].out_dim = 0u;
+		CHECK(lc->load_lora_adapter(6u, zero_out, &err) == -EINVAL && !err.empty(),
+		      "LoRA out_dim == 0 must return -EINVAL");
+	}
+	err.clear();
 	CHECK(lc->load_lora_adapter(4u,
 	                            make_adapter(4u, 4u * D, 4u * NH * HD,
 	                                         std::numeric_limits<float>::quiet_NaN()),

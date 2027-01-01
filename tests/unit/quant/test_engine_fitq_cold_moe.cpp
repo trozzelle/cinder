@@ -295,9 +295,32 @@ void test_unwrap_expert_compute_bundle_variants()
 		CHECK(unwrap_expert_compute_bundle(raw, 64u, 128u, out_bad) == -EINVAL,
 		      "wrong R returns -EINVAL");
 
-		/* Multi-expert un-sliced bundle must fail */
+		/* Multi-expert un-sliced FITQ bundle (plane 0 and aux plane 1) must fail */
 		CHECK(unwrap_expert_compute_bundle(full_dn, 64u, 64u, out_bad) == -EINVAL,
-		      "multi-expert unsliced bundle must fail");
+		      "multi-expert unsliced FITQ bundle must fail");
+		WeightBundle unsliced_aux = raw;
+		unsliced_aux.planes[1].nbytes = raw.planes[1].expert_stride * 2u;
+		CHECK(unwrap_expert_compute_bundle(unsliced_aux, 64u, 64u, out_bad) == -EINVAL,
+		      "FITQ bundle with unsliced aux plane must fail");
+
+		/* Multi-expert un-sliced GgmlBlock bundle must also fail */
+		std::vector<float> f32_2exp(2u * 64u * 32u, 0.25f);
+		WeightBundle gb2{};
+		gb2.format = WeightFormat::GgmlBlock;
+		gb2.ggml_type = GgmlType::F32;
+		gb2.n_planes = 1u;
+		gb2.materialized = true;
+		gb2.planes[0] = {reinterpret_cast<const uint8_t *>(f32_2exp.data()),
+		                 f32_2exp.size() * sizeof(float),
+		                 64u * 4u,
+		                 64u * 32u * sizeof(float),
+		                 PlaneDtype::RawBlock,
+		                 PlaneLayout::RowMajor,
+		                 1u,
+		                 1u,
+		                 0u};
+		CHECK(unwrap_expert_compute_bundle(gb2, 64u, 32u, out_bad) == -EINVAL,
+		      "multi-expert unsliced GgmlBlock bundle must fail");
 
 		/* Truncated plane 1 */
 		WeightBundle trunc_p1 = raw;

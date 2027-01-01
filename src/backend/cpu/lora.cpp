@@ -67,7 +67,7 @@ int CpuRefBackend::load_lora_adapter(uint32_t adapter_id, const LoraAdapter &ada
 			}
 			return -EINVAL;
 		}
-		if (t.rank == 0u ||
+		if (t.rank == 0u || t.in_dim == 0u || t.out_dim == 0u ||
 		    t.a_f16.size() != static_cast<size_t>(t.rank) * static_cast<size_t>(t.in_dim) ||
 		    t.b_f16.size() !=
 		            static_cast<size_t>(t.out_dim) * static_cast<size_t>(t.rank) ||

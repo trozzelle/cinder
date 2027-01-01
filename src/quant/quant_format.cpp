@@ -597,8 +597,12 @@ int unwrap_expert_compute_bundle(const WeightBundle &storage_1exp, uint64_t K, u
 	    storage_1exp.n_planes > kMaxWeightPlanes)
 		return -EINVAL;
 	WeightBundle tmp = storage_1exp;
-	for (uint32_t p = 0u; p < tmp.n_planes; p++)
+	for (uint32_t p = 0u; p < tmp.n_planes; p++) {
+		if (tmp.planes[p].expert_stride > 0u &&
+		    tmp.planes[p].nbytes != tmp.planes[p].expert_stride)
+			return -EINVAL;
 		tmp.planes[p].expert_stride = 0u;
+	}
 	const int rc = validate_materialized_weight_bundle(tmp, K, R);
 	if (rc != 0)
 		return rc;

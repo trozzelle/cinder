@@ -32,12 +32,13 @@ int fitq_unwrap_expert_compute_bundle(const WeightBundle &storage_1exp, uint64_t
 	if (!fitq_is_mixed_expert(storage_1exp.format_flags)) {
 		if (storage_1exp.n_planes == 0u || storage_1exp.n_planes > kMaxWeightPlanes)
 			return -EINVAL;
-		if (storage_1exp.planes[0].expert_stride > 0u &&
-		    storage_1exp.planes[0].nbytes != storage_1exp.planes[0].expert_stride)
-			return -EINVAL;
 		WeightBundle tmp = storage_1exp;
-		for (uint32_t p = 0u; p < tmp.n_planes; p++)
+		for (uint32_t p = 0u; p < tmp.n_planes; p++) {
+			if (tmp.planes[p].expert_stride > 0u &&
+			    tmp.planes[p].nbytes != tmp.planes[p].expert_stride)
+				return -EINVAL;
 			tmp.planes[p].expert_stride = 0u;
+		}
 		const int rc = fitq_validate_bundle(tmp, k32, r32, false);
 		if (rc != 0)
 			return rc;
@@ -46,9 +47,13 @@ int fitq_unwrap_expert_compute_bundle(const WeightBundle &storage_1exp, uint64_t
 	}
 
 	if (storage_1exp.n_planes != fitq_expected_n_planes(storage_1exp.format_flags) ||
-	    storage_1exp.planes[0].expert_stride <= sizeof(FitqExpertMeta) ||
-	    storage_1exp.planes[0].nbytes != storage_1exp.planes[0].expert_stride)
+	    storage_1exp.planes[0].expert_stride <= sizeof(FitqExpertMeta))
 		return -EINVAL;
+	for (uint32_t p = 0u; p < storage_1exp.n_planes; p++) {
+		if (storage_1exp.planes[p].expert_stride > 0u &&
+		    storage_1exp.planes[p].nbytes != storage_1exp.planes[p].expert_stride)
+			return -EINVAL;
+	}
 
 	const int pre_rc = fitq_validate_bundle(storage_1exp, k32, r32, true);
 	if (pre_rc != 0)
