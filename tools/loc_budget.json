@@ -35,8 +35,6 @@
     "src/backend/metal/quant/metal_quant_exl3.mm": 1147,
     "src/backend/metal/quant/metal_quant_fitq.mm": 1423,
     "src/backend/metal/quant/metal_quant_fp4.mm": 960,
-    "src/backend/metal/quant/metal_quant_ops.mm": 3018,
-    "src/backend/metal/sidecar_metal.mm": 2706,
     "src/base/http_transport.cpp": 1732,
     "src/base/log.cpp": 1593,
     "src/base/net_socket.cpp": 891,
