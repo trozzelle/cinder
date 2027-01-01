@@ -24,8 +24,10 @@
 #include <utility>
 #include <vector>
 
-namespace cinder::cli {
-namespace {
+namespace cinder::cli
+{
+namespace
+{
 
 bool parse_mode_name(const std::string &s, bool &is_auto, FitExecMode &m)
 {
@@ -70,10 +72,11 @@ bool parse_reasoning_name(const std::string &s, std::string &out)
 
 } /* namespace */
 
-namespace router_cfg_detail {
+namespace router_cfg_detail
+{
 
 int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, RouteLines &routes,
-		      RouterModelConfig &m)
+                      RouterModelConfig &m)
 {
 	m.line = t.line;
 	if (int rc = reject_unknown_keys(d, t,
@@ -162,7 +165,8 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 			if (!a.is_string())
 				return d.fail(av->line, "'aliases' must be an array of strings");
 			if (!valid_name(a.str))
-				return d.fail(av->line, "invalid model name '" + shorten(a.str) + "': " + kNameRule);
+				return d.fail(av->line, "invalid model name '" + shorten(a.str) +
+				                                "': " + kNameRule);
 			if (int rc = register_name(d, routes, a.str, av->line))
 				return rc;
 			m.aliases.push_back(a.str);
@@ -181,7 +185,7 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 	}
 	{
 		AutoPolicy pol{};
-		bool       has = false;
+		bool has = false;
 		if (int rc = get_enum(d, t, "auto_policy", kAutoPolicyExpect,
 		                      cinder::parse_auto_policy_name, pol, has))
 			return rc;
@@ -236,9 +240,9 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 		KvCacheType both{};
 		KvCacheType k{};
 		KvCacheType v{};
-		bool        has_both = false;
-		bool        has_k    = false;
-		bool        has_v    = false;
+		bool has_both = false;
+		bool has_k = false;
+		bool has_v = false;
 		constexpr const char *kKvExpect = "f16, bf16, f8_e4m3, fp8, q8_0, q4_0, tq4 or tq3";
 		if (int rc = get_enum(d, t, "kv_type", kKvExpect, cinder::parse_kv_cache_type, both,
 		                      has_both))
@@ -353,7 +357,7 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 	}
 	{
 		GpuChoice g{};
-		bool         has = false;
+		bool has = false;
 		if (int rc = get_enum(d, t, "first_gpu", "cpu, metal or hip", parse_router_gpu_name,
 		                      g, has))
 			return rc;
@@ -384,10 +388,11 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 	if (int rc = get_enum(d, t, "moe_cold_tier", "auto, gpu-stream or cpu",
 	                      parse_moe_cold_tier_str, m.moe_cold_tier, present))
 		return rc;
-	if (int rc = get_enum(d, t, "matmul_path", "auto, scalar, wmma or mpp", parse_matmul_name, m.matmul_path, present))
+	if (int rc = get_enum(d, t, "matmul_path", "auto, scalar, wmma or mpp", parse_matmul_name,
+	                      m.matmul_path, present))
 		return rc;
-	if (int rc = get_enum(d, t, "reasoning_format", "auto, deepseek or none", parse_reasoning_name,
-			      m.reasoning_format, present))
+	if (int rc = get_enum(d, t, "reasoning_format", "auto, deepseek or none",
+	                      parse_reasoning_name, m.reasoning_format, present))
 		return rc;
 	if (const TomlValue *vv = t.find("vision_gpu")) {
 		VisionGpuChoice choice{};
@@ -512,14 +517,16 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 
 	/* Finally the filesystem: the checkpoint and optional draft / MTP / DFlash2 / projector refs. */
 	bool pending = false;
-	if (int rc = resolve_model_ref(d, t.find("model")->line, "model", m.model, ctx, m.model_path, pending))
+	if (int rc = resolve_model_ref(d, t.find("model")->line, "model", m.model, ctx,
+	                               m.model_path, pending))
 		return rc;
 	m.pending_pull = pending;
 	auto resolve_optional = [&](const char *key, const std::string &raw, std::string &resolved,
 	                            bool is_present) {
 		if (!is_present)
 			return 0;
-		if (int rc = resolve_model_ref(d, t.find(key)->line, key, raw, ctx, resolved, pending))
+		if (int rc = resolve_model_ref(d, t.find(key)->line, key, raw, ctx, resolved,
+		                               pending))
 			return rc;
 		m.pending_pull = m.pending_pull || pending;
 		return 0;

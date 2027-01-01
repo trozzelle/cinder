@@ -9,7 +9,9 @@
 #include "cli/router_config/internal/router_config_internal.h"
 #include "cli/cinder_models.h"
 #include "cli/cinder_toml.h"
+#include "core/engine_config.h"
 #include "core/engine_options.h"
+#include "fit/quant_isq.h"
 
 #include <cerrno>
 #include <cmath>
@@ -25,8 +27,10 @@
 #include <utility>
 #include <vector>
 
-namespace cinder::cli {
-namespace {
+namespace cinder::cli
+{
+namespace
+{
 
 using router_cfg_detail::to_lower;
 
@@ -65,9 +69,9 @@ std::string match_cached_name(const std::vector<CachedModel> &cached, const std:
 	}
 	if (name.find(':') != std::string::npos)
 		return {};
-	const std::string  prefix = lc + ":";
-	const CachedModel *only   = nullptr;
-	size_t             quants = 0u;
+	const std::string prefix = lc + ":";
+	const CachedModel *only = nullptr;
+	size_t quants = 0u;
 	for (const auto &c : cached) {
 		if (lower_ascii(c.id).rfind(prefix, 0u) == 0u) {
 			only = &c;
@@ -98,10 +102,10 @@ std::string find_cached_model(const std::string &models_dir, const std::string &
 	if (rev.empty())
 		return base != ref ? match_cached_name(cached, base) : std::string();
 
-	const std::string  want   = lower_ascii(base);
-	const std::string  prefix = lower_ascii(repo) + ":";
-	const CachedModel *only   = nullptr;
-	size_t             quants = 0u;
+	const std::string want = lower_ascii(base);
+	const std::string prefix = lower_ascii(repo) + ":";
+	const CachedModel *only = nullptr;
+	size_t quants = 0u;
 	for (const auto &c : cached) {
 		const std::string id = lower_ascii(c.id);
 		if (c.revision == rev && id == want)
@@ -117,7 +121,8 @@ std::string find_cached_model(const std::string &models_dir, const std::string &
 
 } /* namespace */
 
-namespace router_cfg_detail {
+namespace router_cfg_detail
+{
 
 std::string canonical_or_same(const std::string &p)
 {
@@ -133,7 +138,7 @@ std::string canonical_or_same(const std::string &p)
 std::string normalize_lexical(const std::string &path)
 {
 	std::vector<std::string> parts;
-	size_t                   i = 0u;
+	size_t i = 0u;
 	while (i <= path.size()) {
 		size_t j = path.find('/', i);
 		if (j == std::string::npos)
@@ -161,7 +166,7 @@ int get_string(const Diag &d, const TomlTable &t, const char *key, std::string &
 		return 0;
 	if (!v->is_string())
 		return d.fail(v->line, std::string("'") + key + "' must be a string");
-	out     = v->str;
+	out = v->str;
 	present = true;
 	return 0;
 }
@@ -174,45 +179,13 @@ int get_bool(const Diag &d, const TomlTable &t, const char *key, bool &out, bool
 		return 0;
 	if (!v->is_bool())
 		return d.fail(v->line, std::string("'") + key + "' must be a boolean");
-	out     = v->b;
+	out = v->b;
 	present = true;
 	return 0;
 }
 
-int get_uint(const Diag &d, const TomlTable &t, const char *key, int64_t lo, int64_t hi, uint32_t &out,
-	     bool &present)
-{
-	present = false;
-	const TomlValue *v = t.find(key);
-	if (!v)
-		return 0;
-	if (!v->is_int() || v->i < lo || v->i > hi) {
-		return d.fail(v->line, std::string("'") + key + "' must be an integer between " + std::to_string(lo) +
-					       " and " + std::to_string(hi));
-	}
-	out     = static_cast<uint32_t>(v->i);
-	present = true;
-	return 0;
-}
-
-int get_double(const Diag &d, const TomlTable &t, const char *key, double lo, double hi, double &out,
-	       bool &present)
-{
-	present = false;
-	const TomlValue *v = t.find(key);
-	if (!v)
-		return 0;
-	if (!v->is_number() || !std::isfinite(v->as_double()) || v->as_double() < lo || v->as_double() > hi) {
-		return d.fail(v->line, std::string("'") + key + "' must be a number between " + fmt_num(lo) + " and " +
-					       fmt_num(hi));
-	}
-	out     = v->as_double();
-	present = true;
-	return 0;
-}
-
-int get_int(const Diag &d, const TomlTable &t, const char *key, int64_t lo, int64_t hi,
-	    int32_t &out, bool &present)
+int get_uint(const Diag &d, const TomlTable &t, const char *key, int64_t lo, int64_t hi,
+             uint32_t &out, bool &present)
 {
 	present = false;
 	const TomlValue *v = t.find(key);
@@ -220,7 +193,40 @@ int get_int(const Diag &d, const TomlTable &t, const char *key, int64_t lo, int6
 		return 0;
 	if (!v->is_int() || v->i < lo || v->i > hi) {
 		return d.fail(v->line, std::string("'") + key + "' must be an integer between " +
-					       std::to_string(lo) + " and " + std::to_string(hi));
+		                               std::to_string(lo) + " and " + std::to_string(hi));
+	}
+	out = static_cast<uint32_t>(v->i);
+	present = true;
+	return 0;
+}
+
+int get_double(const Diag &d, const TomlTable &t, const char *key, double lo, double hi,
+               double &out, bool &present)
+{
+	present = false;
+	const TomlValue *v = t.find(key);
+	if (!v)
+		return 0;
+	if (!v->is_number() || !std::isfinite(v->as_double()) || v->as_double() < lo ||
+	    v->as_double() > hi) {
+		return d.fail(v->line, std::string("'") + key + "' must be a number between " +
+		                               fmt_num(lo) + " and " + fmt_num(hi));
+	}
+	out = v->as_double();
+	present = true;
+	return 0;
+}
+
+int get_int(const Diag &d, const TomlTable &t, const char *key, int64_t lo, int64_t hi,
+            int32_t &out, bool &present)
+{
+	present = false;
+	const TomlValue *v = t.find(key);
+	if (!v)
+		return 0;
+	if (!v->is_int() || v->i < lo || v->i > hi) {
+		return d.fail(v->line, std::string("'") + key + "' must be an integer between " +
+		                               std::to_string(lo) + " and " + std::to_string(hi));
 	}
 	out = static_cast<int32_t>(v->i);
 	present = true;
@@ -228,7 +234,7 @@ int get_int(const Diag &d, const TomlTable &t, const char *key, int64_t lo, int6
 }
 
 int get_double_open_lo(const Diag &d, const TomlTable &t, const char *key, double lo, double hi,
-		       double &out, bool &present)
+                       double &out, bool &present)
 {
 	present = false;
 	const TomlValue *v = t.find(key);
@@ -237,7 +243,7 @@ int get_double_open_lo(const Diag &d, const TomlTable &t, const char *key, doubl
 	if (!v->is_number() || !std::isfinite(v->as_double()) || v->as_double() <= lo ||
 	    v->as_double() > hi) {
 		return d.fail(v->line, std::string("'") + key + "' must be a number greater than " +
-					       fmt_num(lo) + " and at most " + fmt_num(hi));
+		                               fmt_num(lo) + " and at most " + fmt_num(hi));
 	}
 	out = v->as_double();
 	present = true;
@@ -245,7 +251,7 @@ int get_double_open_lo(const Diag &d, const TomlTable &t, const char *key, doubl
 }
 
 int get_spec_uint(const Diag &d, const TomlTable &t, const char *key, const char *flag,
-		  uint32_t &out, bool &present)
+                  uint32_t &out, bool &present)
 {
 	present = false;
 	const TomlValue *v = t.find(key);
@@ -254,7 +260,7 @@ int get_spec_uint(const Diag &d, const TomlTable &t, const char *key, const char
 	const EngineOptionSpec *spec = find_engine_option_spec(flag);
 	if (!spec || !spec->int_bounds.has_bounds)
 		return d.fail(v->line, std::string("internal error: missing schema bounds for '") +
-					       key + "'");
+		                               key + "'");
 	if (!v->is_int() || !check_option_int_bounds(*spec, v->i))
 		return d.fail(v->line, format_option_int_bounds_error(key, *spec));
 	out = static_cast<uint32_t>(v->i);
@@ -263,7 +269,7 @@ int get_spec_uint(const Diag &d, const TomlTable &t, const char *key, const char
 }
 
 int get_spec_double(const Diag &d, const TomlTable &t, const char *key, const char *flag,
-		    double &out, bool &present)
+                    double &out, bool &present)
 {
 	present = false;
 	const TomlValue *v = t.find(key);
@@ -272,7 +278,7 @@ int get_spec_double(const Diag &d, const TomlTable &t, const char *key, const ch
 	const EngineOptionSpec *spec = find_engine_option_spec(flag);
 	if (!spec || !spec->float_bounds.has_bounds)
 		return d.fail(v->line, std::string("internal error: missing schema bounds for '") +
-					       key + "'");
+		                               key + "'");
 	if (!v->is_number() || !check_option_float_bounds(*spec, v->as_double()))
 		return d.fail(v->line, format_option_float_bounds_error(key, *spec));
 	out = v->as_double();
@@ -289,27 +295,28 @@ int get_duration(const Diag &d, const TomlTable &t, const char *key, uint32_t &o
 	if (v->is_int()) {
 		if (v->i < 0 || v->i > static_cast<int64_t>(UINT32_MAX)) {
 			return d.fail(v->line, std::string("'") + key + "' must be between 0 and " +
-						       std::to_string(UINT32_MAX) + " seconds");
+			                               std::to_string(UINT32_MAX) + " seconds");
 		}
-		out     = static_cast<uint32_t>(v->i);
+		out = static_cast<uint32_t>(v->i);
 		present = true;
 		return 0;
 	}
 	if (!v->is_string()) {
 		return d.fail(v->line, std::string("'") + key +
-					       "' must be a duration string (off, 90s, 10m, 1.5h) or an integer number of seconds");
+		                               "' must be a duration string (off, 90s, 10m, 1.5h) "
+		                               "or an integer number of seconds");
 	}
 	if (!parse_duration_sec(v->str, out)) {
 		return d.fail(v->line, "invalid duration \"" + v->str + "\" for '" + key +
-					       "' (expected off, N, Ns, Nm or Nh)");
+		                               "' (expected off, N, Ns, Nm or Nh)");
 	}
 	present = true;
 	return 0;
 }
 
 /* Smallest-line key of `t` that is not in `allowed`, or nullptr. */
-const std::pair<const std::string, TomlValue> *find_unknown_key(const TomlTable &t,
-								std::initializer_list<const char *> allowed)
+const std::pair<const std::string, TomlValue> *
+find_unknown_key(const TomlTable &t, std::initializer_list<const char *> allowed)
 {
 	const std::pair<const std::string, TomlValue> *worst = nullptr;
 	for (const auto &kv : t.entries) {
@@ -326,8 +333,8 @@ const std::pair<const std::string, TomlValue> *find_unknown_key(const TomlTable 
 	return worst;
 }
 
-int reject_unknown_keys(const Diag &d, const TomlTable &t, std::initializer_list<const char *> allowed,
-			const std::string &where)
+int reject_unknown_keys(const Diag &d, const TomlTable &t,
+                        std::initializer_list<const char *> allowed, const std::string &where)
 {
 	if (const auto *bad = find_unknown_key(t, allowed))
 		return d.fail(bad->second.line, "unknown key '" + bad->first + "' in " + where);
@@ -338,8 +345,9 @@ int register_name(const Diag &d, RouteLines &routes, const std::string &name, in
 {
 	auto [it, inserted] = routes.emplace(name, line);
 	if (!inserted) {
-		return d.fail(line, "duplicate model name '" + shorten(name) + "' (already defined on line " +
-					    std::to_string(it->second) + ")");
+		return d.fail(line, "duplicate model name '" + shorten(name) +
+		                            "' (already defined on line " +
+		                            std::to_string(it->second) + ")");
 	}
 	return 0;
 }
@@ -370,17 +378,18 @@ bool parse_moe_cold_tier_str(const std::string &s, std::string &out)
  * Uncached Hugging Face references fail with the `cinder pull` command, or (auto-pull) are
  * accepted and reported through `pending`.
  */
-int resolve_model_ref(const Diag &d, int line, const char *what, const std::string &ref, const LoadCtx &ctx,
-		      std::string &out_path, bool &pending)
+int resolve_model_ref(const Diag &d, int line, const char *what, const std::string &ref,
+                      const LoadCtx &ctx, std::string &out_path, bool &pending)
 {
 	out_path.clear();
 	pending = false;
 	if (ref.empty())
 		return d.fail(line, std::string("'") + what + "' must not be empty");
 
-	const bool is_abs  = ref.front() == '/';
+	const bool is_abs = ref.front() == '/';
 	const bool is_home = ref == "~" || ref.rfind("~/", 0u) == 0u;
-	const bool is_dot  = ref == "." || ref == ".." || ref.rfind("./", 0u) == 0u || ref.rfind("../", 0u) == 0u;
+	const bool is_dot = ref == "." || ref == ".." || ref.rfind("./", 0u) == 0u ||
+	                    ref.rfind("../", 0u) == 0u;
 	if (is_abs || is_home || is_dot) {
 		std::string composed;
 		if (is_abs) {
@@ -388,10 +397,14 @@ int resolve_model_ref(const Diag &d, int line, const char *what, const std::stri
 		} else if (is_home) {
 			const char *home = std::getenv("HOME");
 			if (!home || home[0] == '\0')
-				return d.fail(line, std::string(what) + " '" + ref + "': cannot expand '~' because $HOME is not set");
+				return d.fail(
+					line,
+					std::string(what) + " '" + ref +
+						"': cannot expand '~' because $HOME is not set");
 			composed = std::string(home) + ref.substr(1u);
 		} else {
-			composed = (ctx.config_dir.empty() ? std::string(".") : ctx.config_dir) + "/" + ref;
+			composed = (ctx.config_dir.empty() ? std::string(".") : ctx.config_dir) +
+			           "/" + ref;
 		}
 		if (composed.front() != '/') {
 			char *cwd = ::realpath(".", nullptr);
@@ -402,8 +415,10 @@ int resolve_model_ref(const Diag &d, int line, const char *what, const std::stri
 		}
 		const std::string norm = normalize_lexical(composed);
 		if (!path_exists(norm)) {
-			return d.fail(line, std::string(what) + " '" + ref + "' does not exist (resolved to '" + norm + "')",
-				      -ENOENT);
+			return d.fail(line,
+			              std::string(what) + " '" + ref +
+			                      "' does not exist (resolved to '" + norm + "')",
+			              -ENOENT);
 		}
 		out_path = canonical_or_same(norm);
 		return 0;
@@ -430,15 +445,18 @@ int resolve_model_ref(const Diag &d, int line, const char *what, const std::stri
 			pending = true;
 			return 0;
 		}
-		const std::string hint = "cinder pull " + repo + (rev.empty() ? std::string() : "@" + rev) +
-					 (quant.empty() ? std::string() : " --file " + quant);
-		return d.fail(line, std::string(what) + " '" + ref + "' is not cached; fetch it with: " + hint +
-					    " (or start the router with --auto-pull)",
-			      -ENOENT);
+		const std::string hint = "cinder pull " + repo +
+		                         (rev.empty() ? std::string() : "@" + rev) +
+		                         (quant.empty() ? std::string() : " --file " + quant);
+		return d.fail(line,
+		              std::string(what) + " '" + ref + "' is not cached; fetch it with: " +
+		                      hint + " (or start the router with --auto-pull)",
+		              -ENOENT);
 	}
-	return d.fail(line, std::string(what) + " '" + ref +
-				    "' not found: it is not an existing path or a cached model id",
-		      -ENOENT);
+	return d.fail(line,
+	              std::string(what) + " '" + ref +
+	                      "' not found: it is not an existing path or a cached model id",
+	              -ENOENT);
 }
 
 } /* namespace router_cfg_detail */
@@ -509,10 +527,10 @@ bool parse_duration_sec(std::string_view s, uint32_t &out_sec)
 		return true;
 	}
 
-	uint64_t mult     = 1u;
-	bool     has_unit = false;
+	uint64_t mult = 1u;
+	bool has_unit = false;
 	if (t.back() == 's' || t.back() == 'm' || t.back() == 'h') {
-		mult     = t.back() == 's' ? 1u : (t.back() == 'm' ? 60u : 3600u);
+		mult = t.back() == 's' ? 1u : (t.back() == 'm' ? 60u : 3600u);
 		has_unit = true;
 		t.pop_back();
 	}
@@ -522,7 +540,7 @@ bool parse_duration_sec(std::string_view s, uint32_t &out_sec)
 	while (p < t.size() && t[p] >= '0' && t[p] <= '9')
 		++p;
 	const size_t int_end = p;
-	bool         frac    = false;
+	bool frac = false;
 	if (p < t.size() && t[p] == '.') {
 		frac = true;
 		++p;
@@ -546,7 +564,7 @@ bool parse_duration_sec(std::string_view s, uint32_t &out_sec)
 		total = v * mult;
 	} else {
 		const double value = std::strtod(t.c_str(), nullptr);
-		const double secs  = value * static_cast<double>(mult);
+		const double secs = value * static_cast<double>(mult);
 		if (!(secs < static_cast<double>(UINT32_MAX) + 0.5))
 			return false;
 		total = static_cast<uint64_t>(std::llround(secs));

@@ -8,12 +8,14 @@
 
 #include "cli/cinder_bench.h"
 
+#include <cstddef>
 #include <iomanip>
 #include <sstream>
 #include <string>
 #include <string_view>
 
-namespace cinder::cli::bench_detail {
+namespace cinder::cli::bench_detail
+{
 
 inline void set_err(std::string *err, const std::string &msg)
 {
@@ -27,7 +29,8 @@ inline std::string trim_ws(std::string_view s)
 	while (lo < s.size() && (s[lo] == ' ' || s[lo] == '\t' || s[lo] == '\r' || s[lo] == '\n'))
 		++lo;
 	size_t hi = s.size();
-	while (hi > lo && (s[hi - 1u] == ' ' || s[hi - 1u] == '\t' || s[hi - 1u] == '\r' || s[hi - 1u] == '\n'))
+	while (hi > lo && (s[hi - 1u] == ' ' || s[hi - 1u] == '\t' || s[hi - 1u] == '\r' ||
+	                   s[hi - 1u] == '\n'))
 		--hi;
 	return std::string(s.substr(lo, hi - lo));
 }

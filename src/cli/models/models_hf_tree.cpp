@@ -21,9 +21,11 @@
 #include <utility>
 #include <vector>
 
-namespace cinder::cli {
+namespace cinder::cli
+{
 
-namespace models_detail {
+namespace models_detail
+{
 
 std::string basename_of(std::string_view path)
 {
@@ -36,7 +38,8 @@ std::string basename_of(std::string_view path)
 	return std::string(path.substr(slash + 1u, end - slash - 1u));
 }
 
-namespace {
+namespace
+{
 
 /* Case-insensitive glob matcher supporting '*' and '?'. */
 bool glob_match_ci(std::string_view pattern, std::string_view text)
@@ -50,7 +53,7 @@ bool glob_match_ci(std::string_view pattern, std::string_view text)
 		if (pi < pattern.size() &&
 		    (pattern[pi] == '?' ||
 		     std::tolower(static_cast<unsigned char>(pattern[pi])) ==
-			     std::tolower(static_cast<unsigned char>(text[ti])))) {
+		             std::tolower(static_cast<unsigned char>(text[ti])))) {
 			++pi;
 			++ti;
 		} else if (pi < pattern.size() && pattern[pi] == '*') {
@@ -128,7 +131,7 @@ bool parse_split_gguf(const std::string &path, std::string &out_stem, uint32_t &
 	for (size_t k = i; k < shard_end; ++k)
 		idx = idx * 10u + static_cast<uint32_t>(no_ext[k] - '0');
 
-	out_stem      = no_ext.substr(0u, i - 1u);
+	out_stem = no_ext.substr(0u, i - 1u);
 	out_shard_idx = idx;
 	return !out_stem.empty();
 }
@@ -139,16 +142,10 @@ bool is_mlx_repo_file(const std::string &path)
 	if (path.find('/') != std::string::npos)
 		return false;
 	const std::string lc = lower_ascii(path);
-	if (lc == "config.json" ||
-	    lc == "generation_config.json" ||
-	    lc == "quantize_config.json" ||
-	    lc == "hf_quant_config.json" ||
-	    lc == "quantization_config.json" ||
-	    lc == "model.safetensors.index.json" ||
-	    lc == "vocab.json" ||
-	    lc == "merges.txt" ||
-	    lc == "special_tokens_map.json" ||
-	    lc == "added_tokens.json" ||
+	if (lc == "config.json" || lc == "generation_config.json" || lc == "quantize_config.json" ||
+	    lc == "hf_quant_config.json" || lc == "quantization_config.json" ||
+	    lc == "model.safetensors.index.json" || lc == "vocab.json" || lc == "merges.txt" ||
+	    lc == "special_tokens_map.json" || lc == "added_tokens.json" ||
 	    lc == "tiktoken.model") {
 		return true;
 	}
@@ -160,9 +157,9 @@ bool is_mlx_repo_file(const std::string &path)
 }
 
 struct GgufBundle {
-	std::string              key;       /* canonical grouping key (lowercase) */
-	std::string              stem;      /* display stem (without -NNNNN-of-MMMMM.gguf or .gguf) */
-	bool                     is_split = false;
+	std::string key;  /* canonical grouping key (lowercase) */
+	std::string stem; /* display stem (without -NNNNN-of-MMMMM.gguf or .gguf) */
+	bool is_split = false;
 	std::vector<std::pair<uint32_t, HfTreeEntry>> shards;
 };
 
@@ -178,11 +175,12 @@ std::vector<GgufBundle> group_gguf_bundles(const std::vector<HfTreeEntry> &files
 		if (!is_split)
 			stem = e.path.substr(0u, e.path.size() - 5u);
 
-		const std::string key = lower_ascii(is_split ? ("split:" + stem) : ("single:" + e.path));
+		const std::string key =
+			lower_ascii(is_split ? ("split:" + stem) : ("single:" + e.path));
 		auto &b = by_key[key];
 		if (b.key.empty()) {
-			b.key      = key;
-			b.stem     = stem;
+			b.key = key;
+			b.stem = stem;
 			b.is_split = is_split;
 		}
 		b.shards.emplace_back(shard_idx, e);
@@ -207,10 +205,8 @@ std::vector<GgufBundle> group_gguf_bundles(const std::vector<HfTreeEntry> &files
 
 } /* namespace */
 
-bool validate_repo_and_rev(const std::string &spec,
-			   std::string &out_repo,
-			   std::string &out_rev,
-			   std::string &err)
+bool validate_repo_and_rev(const std::string &spec, std::string &out_repo, std::string &out_rev,
+                           std::string &err)
 {
 	out_repo.clear();
 	out_rev = "main";
@@ -232,7 +228,7 @@ bool validate_repo_and_rev(const std::string &spec,
 			return false;
 		}
 		out_repo = spec.substr(0u, at);
-		out_rev  = spec.substr(at + 1u);
+		out_rev = spec.substr(at + 1u);
 	} else {
 		out_repo = spec;
 	}
@@ -243,13 +239,14 @@ bool validate_repo_and_rev(const std::string &spec,
 		return false;
 	}
 	const std::string owner = out_repo.substr(0u, slash);
-	const std::string name  = out_repo.substr(slash + 1u);
+	const std::string name = out_repo.substr(slash + 1u);
 
 	auto valid_segment = [](const std::string &seg) -> bool {
 		if (seg.empty() || seg == "." || seg == ".." || seg.find("..") != std::string::npos)
 			return false;
 		for (char c : seg) {
-			if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '_' || c == '-'))
+			if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '_' ||
+			      c == '-'))
 				return false;
 		}
 		return true;
@@ -266,7 +263,8 @@ bool validate_repo_and_rev(const std::string &spec,
 		return false;
 	}
 	for (char c : out_rev) {
-		if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '_' || c == '-' || c == '/')) {
+		if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '_' ||
+		      c == '-' || c == '/')) {
 			err = "revision contains invalid characters: " + out_rev;
 			return false;
 		}
@@ -319,7 +317,8 @@ std::string sanitize_dir_name(std::string_view model_id)
 	for (char c : model_id) {
 		if (c == '/' || c == ':') {
 			out += "--";
-		} else if (std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '_' || c == '-') {
+		} else if (std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '_' ||
+		           c == '-') {
 			out.push_back(c);
 		} else {
 			out.push_back('_');
@@ -338,7 +337,8 @@ std::string derive_gguf_tag(const std::string &file_pattern, const HfTreeEntry &
 			pat.resize(pat.size() - 5u);
 		std::string clean;
 		for (char c : pat) {
-			if (std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '_' || c == '-')
+			if (std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '_' ||
+			    c == '-')
 				clean.push_back(c);
 		}
 		if (!clean.empty() && clean != "." && clean != "..")
@@ -358,9 +358,7 @@ std::string derive_gguf_tag(const std::string &file_pattern, const HfTreeEntry &
 
 using namespace models_detail;
 
-int parse_hf_tree_json(std::string_view json_text,
-		       std::vector<HfTreeEntry> &out,
-		       std::string *err)
+int parse_hf_tree_json(std::string_view json_text, std::vector<HfTreeEntry> &out, std::string *err)
 {
 	out.clear();
 	JsonValue root;
@@ -414,12 +412,9 @@ int parse_hf_tree_json(std::string_view json_text,
 	return 0;
 }
 
-int select_hf_download_files(const std::vector<HfTreeEntry> &tree,
-			     const std::string &file_pattern,
-			     std::string &out_format,
-			     std::vector<HfTreeEntry> &out_files,
-			     std::vector<std::string> &out_gguf_choices,
-			     std::string *err)
+int select_hf_download_files(const std::vector<HfTreeEntry> &tree, const std::string &file_pattern,
+                             std::string &out_format, std::vector<HfTreeEntry> &out_files,
+                             std::vector<std::string> &out_gguf_choices, std::string *err)
 {
 	out_format.clear();
 	out_files.clear();
@@ -437,12 +432,13 @@ int select_hf_download_files(const std::vector<HfTreeEntry> &tree,
 	/* Explicit --file selector targets GGUF bundles first. */
 	if (!file_pattern.empty()) {
 		if (gguf_bundles.empty()) {
-			set_err(err, "--file pattern specified, but repository contains no .gguf files");
+			set_err(err,
+			        "--file pattern specified, but repository contains no .gguf files");
 			return -ENOENT;
 		}
 		const std::string pat_lc = lower_ascii(file_pattern);
 		const bool has_glob = (file_pattern.find('*') != std::string::npos ||
-				       file_pattern.find('?') != std::string::npos);
+		                       file_pattern.find('?') != std::string::npos);
 
 		auto filter_bundles = [&](int tier) -> std::vector<size_t> {
 			std::vector<size_t> hits;
@@ -455,8 +451,10 @@ int select_hf_download_files(const std::vector<HfTreeEntry> &tree,
 					if (stem_lc == pat_lc || stem_base_lc == pat_lc)
 						matched = true;
 					for (const auto &sh : b.shards) {
-						const std::string p_lc = lower_ascii(sh.second.path);
-						const std::string b_lc = lower_ascii(basename_of(sh.second.path));
+						const std::string p_lc =
+							lower_ascii(sh.second.path);
+						const std::string b_lc =
+							lower_ascii(basename_of(sh.second.path));
 						if (p_lc == pat_lc || b_lc == pat_lc) {
 							matched = true;
 							break;
@@ -465,12 +463,16 @@ int select_hf_download_files(const std::vector<HfTreeEntry> &tree,
 				} else if (tier == 1) {
 					if (has_glob) {
 						if (glob_match_ci(file_pattern, b.stem) ||
-						    glob_match_ci(file_pattern, basename_of(b.stem))) {
+						    glob_match_ci(file_pattern,
+						                  basename_of(b.stem))) {
 							matched = true;
 						}
 						for (const auto &sh : b.shards) {
-							if (glob_match_ci(file_pattern, sh.second.path) ||
-							    glob_match_ci(file_pattern, basename_of(sh.second.path))) {
+							if (glob_match_ci(file_pattern,
+							                  sh.second.path) ||
+							    glob_match_ci(
+								    file_pattern,
+								    basename_of(sh.second.path))) {
 								matched = true;
 								break;
 							}
@@ -489,7 +491,8 @@ int select_hf_download_files(const std::vector<HfTreeEntry> &tree,
 					if (substring_match_ci(b.stem, file_pattern))
 						matched = true;
 					for (const auto &sh : b.shards) {
-						if (substring_match_ci(sh.second.path, file_pattern)) {
+						if (substring_match_ci(sh.second.path,
+						                       file_pattern)) {
 							matched = true;
 							break;
 						}
@@ -516,7 +519,8 @@ int select_hf_download_files(const std::vector<HfTreeEntry> &tree,
 		}
 		if (matches.size() > 1u) {
 			for (size_t idx : matches)
-				out_gguf_choices.push_back(gguf_bundles[idx].shards.front().second.path);
+				out_gguf_choices.push_back(
+					gguf_bundles[idx].shards.front().second.path);
 			set_err(err, "multiple GGUF files matched --file '" + file_pattern + "'");
 			return -EAGAIN;
 		}
@@ -547,9 +551,9 @@ int select_hf_download_files(const std::vector<HfTreeEntry> &tree,
 			if (is_mlx_repo_file(e.path))
 				out_files.push_back(e);
 		}
-		std::sort(out_files.begin(), out_files.end(), [](const HfTreeEntry &a, const HfTreeEntry &b) {
-			return a.path < b.path;
-		});
+		std::sort(
+			out_files.begin(), out_files.end(),
+			[](const HfTreeEntry &a, const HfTreeEntry &b) { return a.path < b.path; });
 		return 0;
 	}
 
@@ -563,7 +567,8 @@ int select_hf_download_files(const std::vector<HfTreeEntry> &tree,
 	if (gguf_bundles.size() > 1u) {
 		for (const auto &b : gguf_bundles)
 			out_gguf_choices.push_back(b.shards.front().second.path);
-		set_err(err, "repository contains multiple GGUF quantizations; pass --file <pattern>");
+		set_err(err,
+		        "repository contains multiple GGUF quantizations; pass --file <pattern>");
 		return -EAGAIN;
 	}
 
@@ -571,10 +576,8 @@ int select_hf_download_files(const std::vector<HfTreeEntry> &tree,
 	return -ENOENT;
 }
 
-bool parse_hf_model_ref(const std::string &arg,
-			std::string &out_repo,
-			std::string &out_rev,
-			std::string &out_file_filter)
+bool parse_hf_model_ref(const std::string &arg, std::string &out_repo, std::string &out_rev,
+                        std::string &out_file_filter)
 {
 	out_repo.clear();
 	out_rev.clear();
@@ -597,13 +600,14 @@ bool parse_hf_model_ref(const std::string &arg,
 	if (const size_t colon = arg.find(':'); colon != std::string::npos) {
 		if (arg.find(':', colon + 1u) != std::string::npos)
 			return false;
-		head  = arg.substr(0u, colon);
+		head = arg.substr(0u, colon);
 		quant = arg.substr(colon + 1u);
 		if (quant.empty() || quant.front() == '-' || quant == "." || quant == ".." ||
 		    (ends_with_ci(quant, ".gguf") && quant.size() == 5u))
 			return false;
 		for (char c : quant) {
-			if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '_' || c == '-'))
+			if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '_' ||
+			      c == '-'))
 				return false;
 		}
 	}
@@ -614,11 +618,12 @@ bool parse_hf_model_ref(const std::string &arg,
 	if (!validate_repo_and_rev(head, repo, rev, verr))
 		return false;
 	const std::string name = repo.substr(repo.find('/') + 1u);
-	if (ends_with_ci(name, ".gguf") || ends_with_ci(name, ".safetensors") || ends_with_ci(name, ".bin"))
+	if (ends_with_ci(name, ".gguf") || ends_with_ci(name, ".safetensors") ||
+	    ends_with_ci(name, ".bin"))
 		return false;
 
-	out_repo        = repo;
-	out_rev         = (head.find('@') != std::string::npos) ? rev : std::string();
+	out_repo = repo;
+	out_rev = (head.find('@') != std::string::npos) ? rev : std::string();
 	out_file_filter = quant;
 	return true;
 }

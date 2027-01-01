@@ -26,9 +26,11 @@
 #include <utility>
 #include <vector>
 
-namespace cinder::cli {
+namespace cinder::cli
+{
 
-namespace bench_detail {
+namespace bench_detail
+{
 
 bool is_local_http_url(const std::string &url)
 {
@@ -38,7 +40,8 @@ bool is_local_http_url(const std::string &url)
 
 } /* namespace bench_detail */
 
-namespace {
+namespace
+{
 
 using bench_detail::is_local_http_url;
 using bench_detail::set_err;
@@ -56,15 +59,13 @@ std::string normalize_base_url(const std::string &raw_url)
 	return url;
 }
 
-void probe_status_endpoint(const std::string &base_url,
-			   const std::string &api_key,
-			   const volatile sig_atomic_t *cancel_flag,
-			   BenchCellContext &ctx)
+void probe_status_endpoint(const std::string &base_url, const std::string &api_key,
+                           const volatile sig_atomic_t *cancel_flag, BenchCellContext &ctx)
 {
 	HttpRequestOptions hopts;
-	hopts.timeout_ms   = 5000;
+	hopts.timeout_ms = 5000;
 	hopts.bearer_token = api_key;
-	hopts.cancel_flag  = cancel_flag;
+	hopts.cancel_flag = cancel_flag;
 	HttpResponse resp;
 	if (http_get(base_url + "/v1/status", hopts, resp) != 0 || resp.status != 200)
 		return;
@@ -78,7 +79,8 @@ void probe_status_endpoint(const std::string &base_url,
 	if (!item.is_object())
 		return;
 	if (ctx.active_model_id.empty()) {
-		if (const JsonValue *id = item.find("id"); id && id->is_string() && !id->as_string().empty())
+		if (const JsonValue *id = item.find("id");
+		    id && id->is_string() && !id->as_string().empty())
 			ctx.active_model_id = id->as_string();
 	}
 	const JsonValue *cobj = item.find("cinder");
@@ -90,20 +92,18 @@ void probe_status_endpoint(const std::string &base_url,
 		ctx.fit_reason = fr->as_string();
 	if (const JsonValue *zc = cobj->find("zero_copy"); zc && zc->is_bool()) {
 		ctx.has_zero_copy = true;
-		ctx.zero_copy     = zc->as_bool(false);
+		ctx.zero_copy = zc->as_bool(false);
 	}
 }
 
-int probe_first_model_id(const std::string &base_url,
-			 const std::string &api_key,
-			 const volatile sig_atomic_t *cancel_flag,
-			 std::string &out_id,
-			 std::string *err)
+int probe_first_model_id(const std::string &base_url, const std::string &api_key,
+                         const volatile sig_atomic_t *cancel_flag, std::string &out_id,
+                         std::string *err)
 {
 	HttpRequestOptions hopts;
-	hopts.timeout_ms   = 10000;
+	hopts.timeout_ms = 10000;
 	hopts.bearer_token = api_key;
-	hopts.cancel_flag  = cancel_flag;
+	hopts.cancel_flag = cancel_flag;
 	HttpResponse resp;
 	const int rc = http_get(base_url + "/v1/models", hopts, resp, err);
 	if (rc != 0)
@@ -115,7 +115,8 @@ int probe_first_model_id(const std::string &base_url,
 	JsonValue root;
 	std::string perr;
 	if (json_parse(resp.body, root, &perr) != 0 || !root.is_object()) {
-		set_err(err, "invalid JSON from GET /v1/models" + (perr.empty() ? std::string() : (": " + perr)));
+		set_err(err, "invalid JSON from GET /v1/models" +
+		                     (perr.empty() ? std::string() : (": " + perr)));
 		return -EIO;
 	}
 	const JsonValue *data = root.find("data");
@@ -137,32 +138,29 @@ int probe_first_model_id(const std::string &base_url,
 	return 0;
 }
 
-class ServeBenchDriver final : public BenchDriver {
+class ServeBenchDriver final : public BenchDriver
+{
 public:
-	ServeBenchDriver(const InstallPaths &paths,
-			 const BenchOptions &opts,
-			 const std::string &resolved_model_path,
-			 const volatile sig_atomic_t *cancel_flag,
-			 const std::string &server_bin_override)
-		: paths_(paths),
-		  opts_(opts),
-		  resolved_model_path_(resolved_model_path),
-		  cancel_flag_(cancel_flag),
-		  server_bin_override_(server_bin_override),
-		  attach_mode_(!opts.url.empty())
+	ServeBenchDriver(const InstallPaths &paths, const BenchOptions &opts,
+	                 const std::string &resolved_model_path,
+	                 const volatile sig_atomic_t *cancel_flag,
+	                 const std::string &server_bin_override)
+	    : paths_(paths), opts_(opts), resolved_model_path_(resolved_model_path),
+	      cancel_flag_(cancel_flag), server_bin_override_(server_bin_override),
+	      attach_mode_(!opts.url.empty())
 	{
 		if (attach_mode_)
 			base_url_ = normalize_base_url(opts.url);
 	}
 
-	~ServeBenchDriver() override { finish_cell(); }
+	~ServeBenchDriver() override
+	{
+		finish_cell();
+	}
 
-	int prepare_cell(const std::string &mode,
-			 const std::string &kv_type,
-			 uint32_t max_concurrency,
-			 uint32_t context_len,
-			 BenchCellContext &ctx,
-			 std::string *err) override
+	int prepare_cell(const std::string &mode, const std::string &kv_type,
+	                 uint32_t max_concurrency, uint32_t context_len, BenchCellContext &ctx,
+	                 std::string *err) override
 	{
 		finish_cell();
 		ctx = BenchCellContext{};
@@ -171,8 +169,9 @@ public:
 		if (attach_mode_) {
 			ctx.active_model_id = opts_.model;
 			if (ctx.active_model_id.empty()) {
-				const int mrc = probe_first_model_id(
-					base_url_, opts_.api_key, cancel_flag_, ctx.active_model_id, err);
+				const int mrc =
+					probe_first_model_id(base_url_, opts_.api_key, cancel_flag_,
+				                             ctx.active_model_id, err);
 				if (mrc != 0)
 					return mrc;
 			}
@@ -183,7 +182,7 @@ public:
 				DaemonTelemetry dt;
 				if (probe_macrdnad(default_socket_path(), &dt, 1000) == 0) {
 					ctx.has_gpu_telemetry = true;
-					ctx.gpu_telemetry     = dt;
+					ctx.gpu_telemetry = dt;
 				}
 			}
 			return 0;
@@ -202,7 +201,8 @@ public:
 		}
 		if (max_concurrency > 1u) {
 			serve_args.push_back("--max-batch-size");
-			serve_args.push_back(std::to_string(std::min<uint32_t>(16u, max_concurrency)));
+			serve_args.push_back(
+				std::to_string(std::min<uint32_t>(16u, max_concurrency)));
 		}
 		if (max_concurrency > 16u) {
 			serve_args.push_back("--max-queue");
@@ -223,10 +223,10 @@ public:
 		}
 
 		ManagedServeConfig scfg;
-		scfg.model_path          = resolved_model_path_;
-		scfg.extra_args          = std::move(serve_args);
+		scfg.model_path = resolved_model_path_;
+		scfg.extra_args = std::move(serve_args);
 		scfg.startup_timeout_sec = opts_.startup_timeout_sec;
-		scfg.cancel_flag         = cancel_flag_;
+		scfg.cancel_flag = cancel_flag_;
 		scfg.server_bin_override = server_bin_override_;
 
 		const int rc = proc_.start(paths_, scfg, err);
@@ -237,7 +237,8 @@ public:
 		probe_status_endpoint(base_url_, "", cancel_flag_, ctx);
 		if (ctx.active_model_id.empty()) {
 			std::string ignore;
-			(void)probe_first_model_id(base_url_, "", cancel_flag_, ctx.active_model_id, &ignore);
+			(void)probe_first_model_id(base_url_, "", cancel_flag_, ctx.active_model_id,
+			                           &ignore);
 		}
 		if (ctx.active_model_id.empty())
 			ctx.active_model_id = opts_.model;
@@ -245,14 +246,13 @@ public:
 		DaemonTelemetry dt;
 		if (probe_macrdnad(default_socket_path(), &dt, 1000) == 0) {
 			ctx.has_gpu_telemetry = true;
-			ctx.gpu_telemetry     = dt;
+			ctx.gpu_telemetry = dt;
 		}
 		return 0;
 	}
 
-	int run_iteration(const BenchRequest &req,
-			  BenchIterationResult &out,
-			  std::string *err) override
+	int run_iteration(const BenchRequest &req, BenchIterationResult &out,
+	                  std::string *err) override
 	{
 		out = BenchIterationResult{};
 		const uint32_t conc = std::max<uint32_t>(1u, req.concurrency);
@@ -267,10 +267,12 @@ public:
 		};
 
 		if (conc == 1u) {
-			const std::string prompt = req.prompts.empty() ? std::string("Hello") : req.prompts[0];
+			const std::string prompt =
+				req.prompts.empty() ? std::string("Hello") : req.prompts[0];
 			const auto t0 = BenchClock::now();
-			const int rc = run_one_request(req.model_id, prompt, req.target_prompt_tokens,
-						       req.target_gen_tokens, req.seed, out.requests[0], err);
+			const int rc = run_one_request(
+				req.model_id, prompt, req.target_prompt_tokens,
+				req.target_gen_tokens, req.seed, out.requests[0], err);
 			const auto t1 = BenchClock::now();
 			if (rc != 0) {
 				if (rc != -ECANCELED)
@@ -278,20 +280,21 @@ public:
 				return rc;
 			}
 			out.wall_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-			out.agg_decode_tok_s = (out.wall_ms > 0.0 && out.requests[0].gen_tokens > 0u)
-						       ? (static_cast<double>(out.requests[0].gen_tokens) /
-							  (out.wall_ms / 1000.0))
-						       : 0.0;
+			out.agg_decode_tok_s =
+				(out.wall_ms > 0.0 && out.requests[0].gen_tokens > 0u)
+					? (static_cast<double>(out.requests[0].gen_tokens) /
+			                   (out.wall_ms / 1000.0))
+					: 0.0;
 			return 0;
 		}
 
-		std::mutex              mu;
+		std::mutex mu;
 		std::condition_variable cv_ready;
 		std::condition_variable cv_go;
-		uint32_t                ready_count = 0u;
-		bool                    go          = false;
+		uint32_t ready_count = 0u;
+		bool go = false;
 
-		std::vector<int>         rcs(conc, 0);
+		std::vector<int> rcs(conc, 0);
 		std::vector<std::string> errs(conc);
 		std::vector<std::thread> threads;
 		threads.reserve(conc);
@@ -305,9 +308,13 @@ public:
 						cv_ready.notify_one();
 					cv_go.wait(lk, [&]() { return go; });
 				}
-				const std::string prompt = (w < req.prompts.size()) ? req.prompts[w] : std::string("Hello");
-				rcs[w] = run_one_request(req.model_id, prompt, req.target_prompt_tokens,
-							 req.target_gen_tokens, req.seed + w, out.requests[w], &errs[w]);
+				const std::string prompt = (w < req.prompts.size())
+				                                   ? req.prompts[w]
+				                                   : std::string("Hello");
+				rcs[w] = run_one_request(req.model_id, prompt,
+				                         req.target_prompt_tokens,
+				                         req.target_gen_tokens, req.seed + w,
+				                         out.requests[w], &errs[w]);
 			});
 		}
 
@@ -334,19 +341,22 @@ public:
 		}
 		for (uint32_t w = 0u; w < conc; ++w) {
 			if (rcs[w] != 0) {
-				set_err(err, errs[w].empty() ? "concurrent request failed" : errs[w]);
+				set_err(err,
+				        errs[w].empty() ? "concurrent request failed" : errs[w]);
 				attach_managed_log(err);
 				return rcs[w];
 			}
 		}
 
-		out.wall_ms = std::chrono::duration<double, std::milli>(batch_t1 - batch_t0).count();
+		out.wall_ms =
+			std::chrono::duration<double, std::milli>(batch_t1 - batch_t0).count();
 		uint64_t total_gen = 0u;
 		for (const auto &s : out.requests)
 			total_gen += s.gen_tokens;
-		out.agg_decode_tok_s = (out.wall_ms > 0.0 && total_gen > 0u)
-					       ? (static_cast<double>(total_gen) / (out.wall_ms / 1000.0))
-					       : 0.0;
+		out.agg_decode_tok_s =
+			(out.wall_ms > 0.0 && total_gen > 0u)
+				? (static_cast<double>(total_gen) / (out.wall_ms / 1000.0))
+				: 0.0;
 		return 0;
 	}
 
@@ -359,74 +369,66 @@ public:
 	}
 
 private:
-	std::string build_completions_body(const std::string &model_id,
-					   const std::string &prompt,
-					   uint32_t max_tokens,
-					   uint64_t seed) const
+	std::string build_completions_body(const std::string &model_id, const std::string &prompt,
+	                                   uint32_t max_tokens, uint64_t seed) const
 	{
-		JsonValue root      = JsonValue::make_object();
-		root["model"]       = model_id.empty() ? std::string("default") : model_id;
-		root["prompt"]      = prompt;
-		root["max_tokens"]  = static_cast<int64_t>(max_tokens);
+		JsonValue root = JsonValue::make_object();
+		root["model"] = model_id.empty() ? std::string("default") : model_id;
+		root["prompt"] = prompt;
+		root["max_tokens"] = static_cast<int64_t>(max_tokens);
 		root["temperature"] = 0.0;
-		root["seed"]        = static_cast<int64_t>(seed);
-		root["stream"]      = true;
-		JsonValue so        = JsonValue::make_object();
+		root["seed"] = static_cast<int64_t>(seed);
+		root["stream"] = true;
+		JsonValue so = JsonValue::make_object();
 		so["include_usage"] = true;
 		root["stream_options"] = std::move(so);
 		return json_stringify(root);
 	}
 
-	std::string build_chat_body(const std::string &model_id,
-				    const std::string &prompt,
-				    uint32_t max_tokens,
-				    uint64_t seed) const
+	std::string build_chat_body(const std::string &model_id, const std::string &prompt,
+	                            uint32_t max_tokens, uint64_t seed) const
 	{
-		JsonValue root      = JsonValue::make_object();
-		root["model"]       = model_id.empty() ? std::string("default") : model_id;
-		JsonValue msgs      = JsonValue::make_array();
-		JsonValue umsg      = JsonValue::make_object();
-		umsg["role"]        = "user";
-		umsg["content"]     = prompt;
+		JsonValue root = JsonValue::make_object();
+		root["model"] = model_id.empty() ? std::string("default") : model_id;
+		JsonValue msgs = JsonValue::make_array();
+		JsonValue umsg = JsonValue::make_object();
+		umsg["role"] = "user";
+		umsg["content"] = prompt;
 		msgs.push_back(std::move(umsg));
-		root["messages"]    = std::move(msgs);
-		root["max_tokens"]  = static_cast<int64_t>(max_tokens);
+		root["messages"] = std::move(msgs);
+		root["max_tokens"] = static_cast<int64_t>(max_tokens);
 		root["temperature"] = 0.0;
-		root["seed"]        = static_cast<int64_t>(seed);
-		root["stream"]      = true;
-		JsonValue so        = JsonValue::make_object();
+		root["seed"] = static_cast<int64_t>(seed);
+		root["stream"] = true;
+		JsonValue so = JsonValue::make_object();
 		so["include_usage"] = true;
 		root["stream_options"] = std::move(so);
 		return json_stringify(root);
 	}
 
-	int execute_sse(bool use_chat,
-			const std::string &model_id,
-			const std::string &prompt,
-			uint32_t target_prompt_tokens,
-			uint32_t max_tokens,
-			uint64_t seed,
-			int &http_status,
-			BenchSingleSample &out,
-			std::string *err) const
+	int execute_sse(bool use_chat, const std::string &model_id, const std::string &prompt,
+	                uint32_t target_prompt_tokens, uint32_t max_tokens, uint64_t seed,
+	                int &http_status, BenchSingleSample &out, std::string *err) const
 	{
-		const std::string url  = base_url_ + (use_chat ? "/v1/chat/completions" : "/v1/completions");
-		const std::string body = use_chat ? build_chat_body(model_id, prompt, max_tokens, seed)
-						  : build_completions_body(model_id, prompt, max_tokens, seed);
+		const std::string url =
+			base_url_ + (use_chat ? "/v1/chat/completions" : "/v1/completions");
+		const std::string body =
+			use_chat ? build_chat_body(model_id, prompt, max_tokens, seed)
+				 : build_completions_body(model_id, prompt, max_tokens, seed);
 
 		HttpRequestOptions hopts;
-		hopts.timeout_ms   = static_cast<int>(opts_.request_timeout_sec * 1000u);
+		hopts.timeout_ms = static_cast<int>(opts_.request_timeout_sec * 1000u);
 		hopts.bearer_token = attach_mode_ ? opts_.api_key : std::string();
-		hopts.cancel_flag  = cancel_flag_;
+		hopts.cancel_flag = cancel_flag_;
 
-		bool                   got_first        = false;
+		bool got_first = false;
 		BenchClock::time_point t_first{};
-		uint32_t               chunk_tokens     = 0u;
-		bool                   has_usage_prompt = false;
-		bool                   has_usage_gen    = false;
-		uint32_t               usage_prompt     = 0u;
-		uint32_t               usage_gen        = 0u;
-		std::string            sse_error;
+		uint32_t chunk_tokens = 0u;
+		bool has_usage_prompt = false;
+		bool has_usage_gen = false;
+		uint32_t usage_prompt = 0u;
+		uint32_t usage_gen = 0u;
+		std::string sse_error;
 
 		const auto t0 = BenchClock::now();
 		const int rc = http_post_sse(
@@ -435,58 +437,71 @@ private:
 				JsonValue j;
 				if (json_parse(std::string(ev), j) != 0 || !j.is_object())
 					return true;
-				if (const JsonValue *eobj = j.find("error"); eobj && !eobj->is_null()) {
+				if (const JsonValue *eobj = j.find("error");
+			            eobj && !eobj->is_null()) {
 					if (eobj->is_object()) {
-						if (const JsonValue *m = eobj->find("message"); m && m->is_string())
+						if (const JsonValue *m = eobj->find("message");
+					            m && m->is_string())
 							sse_error = m->as_string();
 					} else if (eobj->is_string()) {
 						sse_error = eobj->as_string();
 					}
 					if (sse_error.empty())
-						sse_error = "server reported error inside SSE stream";
+						sse_error =
+							"server reported error inside SSE stream";
 					return false;
 				}
 				if (const JsonValue *choices = j.find("choices");
-				    choices && choices->is_array() && !choices->as_array().empty()) {
+			            choices && choices->is_array() &&
+			            !choices->as_array().empty()) {
 					const JsonValue &ch = choices->as_array()[0];
 					if (ch.is_object()) {
 						bool has_piece = false;
 						if (const JsonValue *txt = ch.find("text");
-						    txt && txt->is_string() && !txt->as_string().empty()) {
+					            txt && txt->is_string() &&
+					            !txt->as_string().empty()) {
 							has_piece = true;
 						}
-						if (const JsonValue *delta = ch.find("delta"); delta && delta->is_object()) {
-							if (const JsonValue *c = delta->find("content");
-							    c && c->is_string() && !c->as_string().empty()) {
+						if (const JsonValue *delta = ch.find("delta");
+					            delta && delta->is_object()) {
+							if (const JsonValue *c =
+						                    delta->find("content");
+						            c && c->is_string() &&
+						            !c->as_string().empty()) {
 								has_piece = true;
 							}
-							if (const JsonValue *rc_v = delta->find("reasoning_content");
-							    rc_v && rc_v->is_string() && !rc_v->as_string().empty()) {
+							if (const JsonValue *rc_v = delta->find(
+								    "reasoning_content");
+						            rc_v && rc_v->is_string() &&
+						            !rc_v->as_string().empty()) {
 								has_piece = true;
 							}
 						}
 						if (has_piece) {
 							if (!got_first) {
-								t_first   = BenchClock::now();
+								t_first = BenchClock::now();
 								got_first = true;
 							}
 							++chunk_tokens;
 						}
 					}
 				}
-				if (const JsonValue *usage = j.find("usage"); usage && usage->is_object()) {
-					if (const JsonValue *pt = usage->find("prompt_tokens"); pt && pt->is_number()) {
+				if (const JsonValue *usage = j.find("usage");
+			            usage && usage->is_object()) {
+					if (const JsonValue *pt = usage->find("prompt_tokens");
+				            pt && pt->is_number()) {
 						const int64_t v = pt->as_int(0);
 						if (v > 0) {
 							has_usage_prompt = true;
-							usage_prompt     = static_cast<uint32_t>(v);
+							usage_prompt = static_cast<uint32_t>(v);
 						}
 					}
-					if (const JsonValue *ct = usage->find("completion_tokens"); ct && ct->is_number()) {
+					if (const JsonValue *ct = usage->find("completion_tokens");
+				            ct && ct->is_number()) {
 						const int64_t v = ct->as_int(0);
 						if (v >= 0) {
 							has_usage_gen = true;
-							usage_gen     = static_cast<uint32_t>(v);
+							usage_gen = static_cast<uint32_t>(v);
 						}
 					}
 				}
@@ -509,58 +524,58 @@ private:
 			t_first = t_end;
 
 		out = BenchSingleSample{};
-		out.prompt_tokens            = has_usage_prompt ? usage_prompt : target_prompt_tokens;
+		out.prompt_tokens = has_usage_prompt ? usage_prompt : target_prompt_tokens;
 		out.prompt_tokens_from_usage = has_usage_prompt;
-		out.gen_tokens               = has_usage_gen ? usage_gen : chunk_tokens;
-		out.ttft_ms                  = std::chrono::duration<double, std::milli>(t_first - t0).count();
-		out.total_ms                 = std::chrono::duration<double, std::milli>(t_end - t0).count();
+		out.gen_tokens = has_usage_gen ? usage_gen : chunk_tokens;
+		out.ttft_ms = std::chrono::duration<double, std::milli>(t_first - t0).count();
+		out.total_ms = std::chrono::duration<double, std::milli>(t_end - t0).count();
 		if (out.ttft_ms > 0.0 && out.prompt_tokens > 0u)
-			out.prefill_tok_s = static_cast<double>(out.prompt_tokens) / (out.ttft_ms / 1000.0);
+			out.prefill_tok_s =
+				static_cast<double>(out.prompt_tokens) / (out.ttft_ms / 1000.0);
 		const double decode_s = std::chrono::duration<double>(t_end - t_first).count();
 		if (out.gen_tokens > 1u && decode_s > 0.0)
 			out.decode_tok_s = static_cast<double>(out.gen_tokens - 1u) / decode_s;
 		return 0;
 	}
 
-	int run_one_request(const std::string &model_id,
-			    const std::string &prompt,
-			    uint32_t target_prompt_tokens,
-			    uint32_t max_tokens,
-			    uint64_t seed,
-			    BenchSingleSample &out,
-			    std::string *err)
+	int run_one_request(const std::string &model_id, const std::string &prompt,
+	                    uint32_t target_prompt_tokens, uint32_t max_tokens, uint64_t seed,
+	                    BenchSingleSample &out, std::string *err)
 	{
 		int status = 0;
 		const bool use_chat = use_chat_fallback_.load(std::memory_order_acquire);
-		int rc = execute_sse(use_chat, model_id, prompt, target_prompt_tokens, max_tokens, seed, status, out, err);
+		int rc = execute_sse(use_chat, model_id, prompt, target_prompt_tokens, max_tokens,
+		                     seed, status, out, err);
 		if (rc != 0 && !use_chat && (status == 404 || status == 405)) {
 			use_chat_fallback_.store(true, std::memory_order_release);
 			status = 0;
-			rc = execute_sse(true, model_id, prompt, target_prompt_tokens, max_tokens, seed, status, out, err);
+			rc = execute_sse(true, model_id, prompt, target_prompt_tokens, max_tokens,
+			                 seed, status, out, err);
 		}
 		return rc;
 	}
 
-	InstallPaths                 paths_;
-	BenchOptions                 opts_;
-	std::string                  resolved_model_path_;
+	InstallPaths paths_;
+	BenchOptions opts_;
+	std::string resolved_model_path_;
 	const volatile sig_atomic_t *cancel_flag_ = nullptr;
-	std::string                  server_bin_override_;
-	bool                         attach_mode_ = false;
-	ManagedServeProcess          proc_;
-	std::string                  base_url_;
-	std::atomic<bool>            use_chat_fallback_{false};
+	std::string server_bin_override_;
+	bool attach_mode_ = false;
+	ManagedServeProcess proc_;
+	std::string base_url_;
+	std::atomic<bool> use_chat_fallback_{false};
 };
 
 } /* namespace */
 
 std::unique_ptr<BenchDriver> create_serve_bench_driver(const InstallPaths &paths,
-						       const BenchOptions &opts,
-						       const std::string &resolved_model_path,
-						       const volatile sig_atomic_t *cancel_flag,
-						       const std::string &server_bin_override)
+                                                       const BenchOptions &opts,
+                                                       const std::string &resolved_model_path,
+                                                       const volatile sig_atomic_t *cancel_flag,
+                                                       const std::string &server_bin_override)
 {
-	return std::make_unique<ServeBenchDriver>(paths, opts, resolved_model_path, cancel_flag, server_bin_override);
+	return std::make_unique<ServeBenchDriver>(paths, opts, resolved_model_path, cancel_flag,
+	                                          server_bin_override);
 }
 
 } /* namespace cinder::cli */

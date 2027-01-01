@@ -20,10 +20,11 @@
 #include <utility>
 #include <vector>
 
-namespace cinder::cli::router_cfg_detail {
+namespace cinder::cli::router_cfg_detail
+{
 
-inline constexpr const char *kNameRule =
-	"names must be 1-256 printable ASCII characters without whitespace or ':' and must not start with '-'";
+inline constexpr const char *kNameRule = "names must be 1-256 printable ASCII characters without "
+					 "whitespace or ':' and must not start with '-'";
 
 inline constexpr const char *kAutoPolicyExpect =
 	"one of hip-first, metal-first, unified-first, metal-only, prefill-first";
@@ -63,13 +64,14 @@ inline bool addressable_cache_id(const std::string &id)
 }
 
 struct Diag {
-	std::string  source;
+	std::string source;
 	std::string *err = nullptr;
 
 	int fail(int line, const std::string &msg, int rc = -EINVAL) const
 	{
 		if (err)
-			*err = (line > 0) ? source + ":" + std::to_string(line) + ": " + msg : source + ": " + msg;
+			*err = (line > 0) ? source + ":" + std::to_string(line) + ": " + msg
+			                  : source + ": " + msg;
 		return rc;
 	}
 };
@@ -77,7 +79,7 @@ struct Diag {
 struct LoadCtx {
 	std::string config_dir; /* absolute directory of router.toml ("" without a file) */
 	std::string models_dir;
-	bool        allow_auto_pull = false;
+	bool allow_auto_pull = false;
 };
 
 /* Name -> line of its definition, shared across all models to catch duplicates. */
@@ -88,24 +90,24 @@ std::string normalize_lexical(const std::string &path);
 
 int get_string(const Diag &d, const TomlTable &t, const char *key, std::string &out, bool &present);
 int get_bool(const Diag &d, const TomlTable &t, const char *key, bool &out, bool &present);
-int get_uint(const Diag &d, const TomlTable &t, const char *key, int64_t lo, int64_t hi, uint32_t &out,
-	     bool &present);
-int get_double(const Diag &d, const TomlTable &t, const char *key, double lo, double hi, double &out,
-	       bool &present);
+int get_uint(const Diag &d, const TomlTable &t, const char *key, int64_t lo, int64_t hi,
+             uint32_t &out, bool &present);
+int get_double(const Diag &d, const TomlTable &t, const char *key, double lo, double hi,
+               double &out, bool &present);
 int get_int(const Diag &d, const TomlTable &t, const char *key, int64_t lo, int64_t hi,
-	    int32_t &out, bool &present);
+            int32_t &out, bool &present);
 int get_double_open_lo(const Diag &d, const TomlTable &t, const char *key, double lo, double hi,
-		       double &out, bool &present);
+                       double &out, bool &present);
 int get_spec_uint(const Diag &d, const TomlTable &t, const char *key, const char *flag,
-		  uint32_t &out, bool &present);
+                  uint32_t &out, bool &present);
 int get_spec_double(const Diag &d, const TomlTable &t, const char *key, const char *flag,
-		    double &out, bool &present);
+                    double &out, bool &present);
 int get_duration(const Diag &d, const TomlTable &t, const char *key, uint32_t &out, bool &present);
 
 /* Enum-like string keys: the message names the accepted spellings. */
 template <typename T, typename ParseFn>
-int get_enum(const Diag &d, const TomlTable &t, const char *key, const char *expected, ParseFn parse, T &out,
-	     bool &present)
+int get_enum(const Diag &d, const TomlTable &t, const char *key, const char *expected,
+             ParseFn parse, T &out, bool &present)
 {
 	present = false;
 	const TomlValue *v = t.find(key);
@@ -117,13 +119,13 @@ int get_enum(const Diag &d, const TomlTable &t, const char *key, const char *exp
 	return 0;
 }
 
-const std::pair<const std::string, TomlValue> *find_unknown_key(const TomlTable &t,
-								std::initializer_list<const char *> allowed);
-int reject_unknown_keys(const Diag &d, const TomlTable &t, std::initializer_list<const char *> allowed,
-			const std::string &where);
+const std::pair<const std::string, TomlValue> *
+find_unknown_key(const TomlTable &t, std::initializer_list<const char *> allowed);
+int reject_unknown_keys(const Diag &d, const TomlTable &t,
+                        std::initializer_list<const char *> allowed, const std::string &where);
 int register_name(const Diag &d, RouteLines &routes, const std::string &name, int line);
-int resolve_model_ref(const Diag &d, int line, const char *what, const std::string &ref, const LoadCtx &ctx,
-		      std::string &out_path, bool &pending);
+int resolve_model_ref(const Diag &d, int line, const char *what, const std::string &ref,
+                      const LoadCtx &ctx, std::string &out_path, bool &pending);
 
 bool parse_weights_name(const std::string &s, std::string &out);
 bool parse_moe_cold_tier_str(const std::string &s, std::string &out);
@@ -131,7 +133,7 @@ bool parse_moe_cold_tier_str(const std::string &s, std::string &out);
 int parse_extra_args(const Diag &d, const TomlTable &t, std::vector<std::string> &out);
 int parse_profiles(const Diag &d, const TomlValue &pv, std::vector<RouterProfile> &out);
 int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, RouteLines &routes,
-		      RouterModelConfig &m);
+                      RouterModelConfig &m);
 
 } /* namespace cinder::cli::router_cfg_detail */
 

@@ -19,21 +19,21 @@
 #include <utility>
 #include <vector>
 
-namespace cinder::cli {
+namespace cinder::cli
+{
 
-int run_benchmark_suite(const BenchOptions &opts,
-			BenchDriver &driver,
-			const cinder::Tokenizer *local_tok,
-			const volatile sig_atomic_t *cancel_flag,
-			const std::function<void(std::string_view)> &progress_cb,
-			BenchReport &report)
+int run_benchmark_suite(const BenchOptions &opts, BenchDriver &driver,
+                        const cinder::Tokenizer *local_tok,
+                        const volatile sig_atomic_t *cancel_flag,
+                        const std::function<void(std::string_view)> &progress_cb,
+                        BenchReport &report)
 {
 	const uint32_t context_len = resolve_bench_context_len(opts);
 	const auto cells = expand_bench_cells(opts);
-	report.driver      = opts.driver;
+	report.driver = opts.driver;
 	report.warm_prefix = opts.warm_prefix;
-	report.warmup      = opts.warmup;
-	report.repeats     = opts.repeats;
+	report.warmup = opts.warmup;
+	report.repeats = opts.repeats;
 	report.results.clear();
 	report.results.reserve(cells.size());
 
@@ -53,7 +53,10 @@ int run_benchmark_suite(const BenchOptions &opts,
 			std::chrono::duration_cast<std::chrono::microseconds>(
 				std::chrono::system_clock::now().time_since_epoch())
 				.count());
-		global_nonce_seq = ((now_us ^ (static_cast<uint64_t>(::getpid()) << 16u)) & 0xffffffffull) * 1000ull + 1ull;
+		global_nonce_seq =
+			((now_us ^ (static_cast<uint64_t>(::getpid()) << 16u)) & 0xffffffffull) *
+				1000ull +
+			1ull;
 	}
 
 	while (idx < cells.size()) {
@@ -61,22 +64,22 @@ int run_benchmark_suite(const BenchOptions &opts,
 			return 130;
 
 		const std::string &group_mode = cells[idx].mode;
-		const std::string &group_kv   = cells[idx].kv_type;
+		const std::string &group_kv = cells[idx].kv_type;
 		size_t group_end = idx;
-		while (group_end < cells.size() &&
-		       cells[group_end].mode == group_mode &&
+		while (group_end < cells.size() && cells[group_end].mode == group_mode &&
 		       cells[group_end].kv_type == group_kv) {
 			++group_end;
 		}
 
 		if (progress_cb) {
 			progress_cb("Preparing mode=" + group_mode + " kv=" + group_kv +
-				    " (context_len=" + std::to_string(context_len) + ")...");
+			            " (context_len=" + std::to_string(context_len) + ")...");
 		}
 
 		BenchCellContext ctx;
 		std::string prep_err;
-		int prc = driver.prepare_cell(group_mode, group_kv, max_c, context_len, ctx, &prep_err);
+		int prc = driver.prepare_cell(group_mode, group_kv, max_c, context_len, ctx,
+		                              &prep_err);
 		if (prc == -ECANCELED || (cancel_flag && *cancel_flag)) {
 			driver.finish_cell();
 			return 130;
@@ -85,18 +88,19 @@ int run_benchmark_suite(const BenchOptions &opts,
 			any_error = true;
 			const std::string msg = prep_err.empty() ? "cell setup failed" : prep_err;
 			if (progress_cb)
-				progress_cb("ERROR mode=" + group_mode + " kv=" + group_kv + ": " + msg);
+				progress_cb("ERROR mode=" + group_mode + " kv=" + group_kv + ": " +
+				            msg);
 			for (size_t k = idx; k < group_end; ++k) {
 				BenchCellResult res;
-				res.mode                 = cells[k].mode;
-				res.resolved_mode        = cells[k].mode;
-				res.kv_type              = cells[k].kv_type;
+				res.mode = cells[k].mode;
+				res.resolved_mode = cells[k].mode;
+				res.kv_type = cells[k].kv_type;
 				res.target_prompt_tokens = cells[k].prompt_tokens;
-				res.target_gen_tokens    = cells[k].gen_tokens;
-				res.concurrency          = cells[k].concurrency;
-				res.warm_prefix          = opts.warm_prefix;
-				res.status               = "error";
-				res.error                = msg;
+				res.target_gen_tokens = cells[k].gen_tokens;
+				res.concurrency = cells[k].concurrency;
+				res.warm_prefix = opts.warm_prefix;
+				res.status = "error";
+				res.error = msg;
 				report.results.push_back(std::move(res));
 			}
 			driver.finish_cell();
@@ -115,7 +119,7 @@ int run_benchmark_suite(const BenchOptions &opts,
 
 		if (ctx.has_gpu_telemetry && !report.has_gpu) {
 			report.has_gpu = true;
-			report.gpu     = ctx.gpu_telemetry;
+			report.gpu = ctx.gpu_telemetry;
 		}
 		if (!ctx.active_model_id.empty() && report.model.id.empty())
 			report.model.id = ctx.active_model_id;
@@ -132,25 +136,29 @@ int run_benchmark_suite(const BenchOptions &opts,
 				driver.finish_cell();
 				ctx = BenchCellContext{};
 				prep_err.clear();
-				prc = driver.prepare_cell(group_mode, group_kv, max_c, context_len, ctx, &prep_err);
+				prc = driver.prepare_cell(group_mode, group_kv, max_c, context_len,
+				                          ctx, &prep_err);
 				if (prc == -ECANCELED || (cancel_flag && *cancel_flag))
 					return 130;
 				if (prc != 0) {
 					any_error = true;
-					const std::string msg = prep_err.empty() ? "server recovery failed" : prep_err;
+					const std::string msg = prep_err.empty()
+					                                ? "server recovery failed"
+					                                : prep_err;
 					if (progress_cb)
-						progress_cb("ERROR mode=" + group_mode + " kv=" + group_kv + ": " + msg);
+						progress_cb("ERROR mode=" + group_mode +
+						            " kv=" + group_kv + ": " + msg);
 					for (size_t j = k; j < group_end; ++j) {
 						BenchCellResult er;
-						er.mode                 = cells[j].mode;
-						er.resolved_mode        = cells[j].mode;
-						er.kv_type              = cells[j].kv_type;
+						er.mode = cells[j].mode;
+						er.resolved_mode = cells[j].mode;
+						er.kv_type = cells[j].kv_type;
 						er.target_prompt_tokens = cells[j].prompt_tokens;
-						er.target_gen_tokens    = cells[j].gen_tokens;
-						er.concurrency          = cells[j].concurrency;
-						er.warm_prefix          = opts.warm_prefix;
-						er.status               = "error";
-						er.error                = msg;
+						er.target_gen_tokens = cells[j].gen_tokens;
+						er.concurrency = cells[j].concurrency;
+						er.warm_prefix = opts.warm_prefix;
+						er.status = "error";
+						er.error = msg;
 						report.results.push_back(std::move(er));
 					}
 					break;
@@ -160,38 +168,41 @@ int run_benchmark_suite(const BenchOptions &opts,
 
 			BenchCellResult res;
 			res.mode = (group_mode == "remote" && !ctx.resolved_mode.empty())
-					   ? ctx.resolved_mode
-					   : cell.mode;
-			res.resolved_mode        = ctx.resolved_mode.empty() ? res.mode : ctx.resolved_mode;
-			res.fit_reason           = ctx.fit_reason;
-			res.kv_type              = cell.kv_type;
+			                   ? ctx.resolved_mode
+			                   : cell.mode;
+			res.resolved_mode =
+				ctx.resolved_mode.empty() ? res.mode : ctx.resolved_mode;
+			res.fit_reason = ctx.fit_reason;
+			res.kv_type = cell.kv_type;
 			res.target_prompt_tokens = cell.prompt_tokens;
-			res.target_gen_tokens    = cell.gen_tokens;
-			res.concurrency          = cell.concurrency;
-			res.warm_prefix          = opts.warm_prefix;
-			res.has_zero_copy        = ctx.has_zero_copy;
-			res.zero_copy            = ctx.zero_copy;
+			res.target_gen_tokens = cell.gen_tokens;
+			res.concurrency = cell.concurrency;
+			res.warm_prefix = opts.warm_prefix;
+			res.has_zero_copy = ctx.has_zero_copy;
+			res.zero_copy = ctx.zero_copy;
 
 			if (progress_cb) {
-				progress_cb("Running mode=" + res.resolved_mode + " kv=" + cell.kv_type +
-					    " p=" + std::to_string(cell.prompt_tokens) +
-					    " n=" + std::to_string(cell.gen_tokens) +
-					    " c=" + std::to_string(cell.concurrency) +
-					    " (warmup=" + std::to_string(opts.warmup) +
-					    ", repeats=" + std::to_string(opts.repeats) + ")...");
+				progress_cb("Running mode=" + res.resolved_mode +
+				            " kv=" + cell.kv_type +
+				            " p=" + std::to_string(cell.prompt_tokens) +
+				            " n=" + std::to_string(cell.gen_tokens) +
+				            " c=" + std::to_string(cell.concurrency) +
+				            " (warmup=" + std::to_string(opts.warmup) +
+				            ", repeats=" + std::to_string(opts.repeats) + ")...");
 			}
 
 			auto make_request = [&](uint32_t iter_idx) -> BenchRequest {
 				BenchRequest req;
-				req.mode                 = cell.mode;
-				req.kv_type              = cell.kv_type;
-				req.model_id             = !ctx.active_model_id.empty() ? ctx.active_model_id : opts.model;
+				req.mode = cell.mode;
+				req.kv_type = cell.kv_type;
+				req.model_id = !ctx.active_model_id.empty() ? ctx.active_model_id
+				                                            : opts.model;
 				req.target_prompt_tokens = cell.prompt_tokens;
-				req.target_gen_tokens    = cell.gen_tokens;
-				req.concurrency          = cell.concurrency;
-				req.seed                 = opts.seed;
-				req.warm_prefix          = opts.warm_prefix;
-				req.iteration_index      = iter_idx;
+				req.target_gen_tokens = cell.gen_tokens;
+				req.concurrency = cell.concurrency;
+				req.seed = opts.seed;
+				req.warm_prefix = opts.warm_prefix;
+				req.iteration_index = iter_idx;
 				req.prompts.reserve(cell.concurrency);
 				const uint64_t seq = global_nonce_seq++;
 				for (uint32_t w = 0u; w < cell.concurrency; ++w) {
@@ -200,9 +211,11 @@ int run_benchmark_suite(const BenchOptions &opts,
 							*local_tok, cell.prompt_tokens, opts.seed,
 							opts.warm_prefix, seq, w));
 					} else {
-						req.prompts.push_back(build_synthetic_prompt_estimated(
-							cell.prompt_tokens, remote_chars_per_token, opts.seed,
-							opts.warm_prefix, seq, w));
+						req.prompts.push_back(
+							build_synthetic_prompt_estimated(
+								cell.prompt_tokens,
+								remote_chars_per_token, opts.seed,
+								opts.warm_prefix, seq, w));
 					}
 				}
 				return req;
@@ -229,23 +242,25 @@ int run_benchmark_suite(const BenchOptions &opts,
 				    wout.requests[0].prompt_tokens_from_usage &&
 				    wout.requests[0].prompt_tokens >= 32u &&
 				    !wreq.prompts.empty()) {
-					const double measured = static_cast<double>(wreq.prompts[0].size()) /
-								static_cast<double>(wout.requests[0].prompt_tokens);
+					const double measured =
+						static_cast<double>(wreq.prompts[0].size()) /
+						static_cast<double>(wout.requests[0].prompt_tokens);
 					remote_chars_per_token = std::clamp(measured, 1.5, 8.0);
-					remote_calibrated      = true;
+					remote_calibrated = true;
 				}
 			}
 
 			if (cell_failed) {
-				any_error      = true;
+				any_error = true;
 				need_reprepare = true;
-				res.status     = "error";
-				res.error      = iter_err.empty() ? "warmup iteration failed" : iter_err;
+				res.status = "error";
+				res.error = iter_err.empty() ? "warmup iteration failed" : iter_err;
 				if (progress_cb) {
-					progress_cb("ERROR mode=" + res.resolved_mode + " p=" +
-						    std::to_string(cell.prompt_tokens) + " n=" +
-						    std::to_string(cell.gen_tokens) + " c=" +
-						    std::to_string(cell.concurrency) + ": " + res.error);
+					progress_cb("ERROR mode=" + res.resolved_mode +
+					            " p=" + std::to_string(cell.prompt_tokens) +
+					            " n=" + std::to_string(cell.gen_tokens) +
+					            " c=" + std::to_string(cell.concurrency) +
+					            ": " + res.error);
 				}
 				report.results.push_back(std::move(res));
 				continue;
@@ -274,7 +289,8 @@ int run_benchmark_suite(const BenchOptions &opts,
 					break;
 				}
 				for (const auto &s : mout.requests) {
-					prompt_tok_vals.push_back(static_cast<double>(s.prompt_tokens));
+					prompt_tok_vals.push_back(
+						static_cast<double>(s.prompt_tokens));
 					gen_tok_vals.push_back(static_cast<double>(s.gen_tokens));
 					if (s.ttft_ms > 0.0)
 						ttft_vals.push_back(s.ttft_ms);
@@ -284,8 +300,8 @@ int run_benchmark_suite(const BenchOptions &opts,
 						decode_vals.push_back(s.decode_tok_s);
 					if (s.has_infer_metrics) {
 						res.has_infer_metrics = true;
-						res.has_zero_copy     = true;
-						res.zero_copy         = s.zero_copy;
+						res.has_zero_copy = true;
+						res.zero_copy = s.zero_copy;
 						if (!s.infer_mode.empty())
 							res.resolved_mode = s.infer_mode;
 						handoff_vals.push_back(s.handoff_us);
@@ -298,30 +314,32 @@ int run_benchmark_suite(const BenchOptions &opts,
 			}
 
 			if (cell_failed) {
-				any_error      = true;
+				any_error = true;
 				need_reprepare = true;
-				res.status     = "error";
-				res.error      = iter_err.empty() ? "measured iteration failed" : iter_err;
+				res.status = "error";
+				res.error =
+					iter_err.empty() ? "measured iteration failed" : iter_err;
 				if (progress_cb) {
-					progress_cb("ERROR mode=" + res.resolved_mode + " p=" +
-						    std::to_string(cell.prompt_tokens) + " n=" +
-						    std::to_string(cell.gen_tokens) + " c=" +
-						    std::to_string(cell.concurrency) + ": " + res.error);
+					progress_cb("ERROR mode=" + res.resolved_mode +
+					            " p=" + std::to_string(cell.prompt_tokens) +
+					            " n=" + std::to_string(cell.gen_tokens) +
+					            " c=" + std::to_string(cell.concurrency) +
+					            ": " + res.error);
 				}
 				report.results.push_back(std::move(res));
 				continue;
 			}
 
 			res.actual_prompt_tokens_mean = compute_scalar_stats(prompt_tok_vals).mean;
-			res.actual_gen_tokens_mean    = compute_scalar_stats(gen_tok_vals).mean;
-			res.ttft_ms                   = compute_scalar_stats(ttft_vals);
-			res.prefill_tok_s             = compute_scalar_stats(prefill_vals);
-			res.decode_tok_s              = compute_scalar_stats(decode_vals);
-			res.agg_decode_tok_s          = compute_scalar_stats(agg_vals);
+			res.actual_gen_tokens_mean = compute_scalar_stats(gen_tok_vals).mean;
+			res.ttft_ms = compute_scalar_stats(ttft_vals);
+			res.prefill_tok_s = compute_scalar_stats(prefill_vals);
+			res.decode_tok_s = compute_scalar_stats(decode_vals);
+			res.agg_decode_tok_s = compute_scalar_stats(agg_vals);
 			if (res.has_infer_metrics) {
-				res.handoff_us        = compute_scalar_stats(handoff_vals);
+				res.handoff_us = compute_scalar_stats(handoff_vals);
 				res.state_transfer_ms = compute_scalar_stats(state_vals);
-				res.spec_accept_rate  = compute_scalar_stats(spec_vals);
+				res.spec_accept_rate = compute_scalar_stats(spec_vals);
 			}
 			report.results.push_back(std::move(res));
 		}

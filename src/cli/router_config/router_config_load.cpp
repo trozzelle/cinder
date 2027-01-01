@@ -11,6 +11,7 @@
 #include "cli/cinder_toml.h"
 #include "base/log.h"
 #include "base/net_socket.h"
+#include "core/engine_config.h"
 #include "core/engine_options.h"
 #include "fit/model_fit.h"
 
@@ -26,8 +27,10 @@
 #include <utility>
 #include <vector>
 
-namespace cinder::cli {
-namespace {
+namespace cinder::cli
+{
+namespace
+{
 
 using router_cfg_detail::addressable_cache_id;
 using router_cfg_detail::canonical_or_same;
@@ -63,7 +66,8 @@ bool parse_reasoning_effort_name(std::string_view s, std::string &out)
 	return false;
 }
 
-int parse_router_table(const Diag &d, const TomlTable &t, const std::string &config_dir, RouterConfig &cfg)
+int parse_router_table(const Diag &d, const TomlTable &t, const std::string &config_dir,
+                       RouterConfig &cfg)
 {
 	if (int rc = reject_unknown_keys(d, t,
 	                                 {"host",
@@ -110,7 +114,8 @@ int parse_router_table(const Diag &d, const TomlTable &t, const std::string &con
 			}
 		}
 		if (!ok)
-			return d.fail(hv->line, "'host' must be a non-empty string without whitespace");
+			return d.fail(hv->line,
+			              "'host' must be a non-empty string without whitespace");
 		if (hv->str.rfind("unix:", 0) == 0) {
 			ListenEndpoint ep;
 			std::string perr;
@@ -273,21 +278,25 @@ int parse_router_table(const Diag &d, const TomlTable &t, const std::string &con
 			}
 		}
 		if (!ok) {
-			return d.fail(pv->line,
-				      "'prefix_cache_dir' must be a non-empty string without control characters");
+			return d.fail(pv->line, "'prefix_cache_dir' must be a non-empty string "
+			                        "without control characters");
 		}
 		std::string dir = pv->str;
 		if (dir == "~" || dir.rfind("~/", 0u) == 0u) {
 			const char *home = std::getenv("HOME");
 			if (!home || home[0] == '\0') {
-				return d.fail(pv->line,
-					      "'prefix_cache_dir' '" + shorten(dir) + "': cannot expand '~' because $HOME is not set");
+				return d.fail(
+					pv->line,
+					"'prefix_cache_dir' '" + shorten(dir) +
+						"': cannot expand '~' because $HOME is not set");
 			}
 			dir = std::string(home) + dir.substr(1u);
 		} else if (dir[0] != '/') {
 			if (config_dir.empty()) {
-				return d.fail(pv->line,
-					      "'prefix_cache_dir' '" + shorten(dir) + "' must be an absolute path or start with '~/'");
+				return d.fail(
+					pv->line,
+					"'prefix_cache_dir' '" + shorten(dir) +
+						"' must be an absolute path or start with '~/'");
 			}
 			dir = normalize_lexical(config_dir + "/" + dir);
 		}
@@ -343,8 +352,8 @@ void merge_cached_models(RouterConfig &cfg, RouteLines &routes)
 		if (!taken_paths.insert(canonical_or_same(c.entry_path)).second)
 			continue;
 		RouterModelConfig m;
-		m.id         = c.id;
-		m.model      = c.id;
+		m.id = c.id;
+		m.model = c.id;
 		m.model_path = c.entry_path;
 		m.discovered = true;
 		routes.emplace(c.id, 0);
@@ -372,7 +381,7 @@ void apply_router_model_defaults(RouterConfig &cfg)
 			m.prefix_cache_disk_mb = std::nullopt;
 			m.prefix_cache_dir.clear();
 			m.prefix_cache_disk_writes_gb = std::nullopt;
-			m.cache_history_spacing       = std::nullopt;
+			m.cache_history_spacing = std::nullopt;
 			continue;
 		}
 		m.prefix_cache_disk_mb = cfg.prefix_cache_disk_mb;
@@ -406,13 +415,16 @@ std::string config_directory(const std::string &toml_path)
 	if (toml_path.empty())
 		return {};
 	const size_t slash = toml_path.rfind('/');
-	const std::string dir = slash == std::string::npos ? std::string(".") : (slash == 0u ? "/" : toml_path.substr(0u, slash));
+	const std::string dir = slash == std::string::npos
+	                                ? std::string(".")
+	                                : (slash == 0u ? "/" : toml_path.substr(0u, slash));
 	return canonical_or_same(dir);
 }
 
 } /* namespace */
 
-namespace router_cfg_detail {
+namespace router_cfg_detail
+{
 
 int parse_extra_args(const Diag &d, const TomlTable &t, std::vector<std::string> &out)
 {
@@ -429,8 +441,10 @@ int parse_extra_args(const Diag &d, const TomlTable &t, std::vector<std::string>
 		 * no flag needs any other control character). */
 		for (unsigned char c : item.str) {
 			if (c < 0x20u || c == 0x7Fu) {
-				return d.fail(v->line, "extra_args[" + std::to_string(i) +
-							       "] must not contain NUL or control characters");
+				return d.fail(
+					v->line,
+					"extra_args[" + std::to_string(i) +
+						"] must not contain NUL or control characters");
 			}
 		}
 		out.push_back(item.str);
@@ -511,15 +525,20 @@ int parse_extra_args(const Diag &d, const TomlTable &t, std::vector<std::string>
 int parse_profiles(const Diag &d, const TomlValue &pv, std::vector<RouterProfile> &out)
 {
 	if (!pv.is_table())
-		return d.fail(pv.line, "'profiles' must be a table of profile tables ([models.profiles.<name>])");
+		return d.fail(
+			pv.line,
+			"'profiles' must be a table of profile tables ([models.profiles.<name>])");
 	for (const auto &kv : pv.table.entries) {
 		const std::string &name = kv.first;
-		const TomlValue   &pt   = kv.second;
+		const TomlValue &pt = kv.second;
 		if (!pt.is_table()) {
-			return d.fail(pt.line, "profile '" + name + "' must be a table ([models.profiles." + name + "])");
+			return d.fail(pt.line, "profile '" + name +
+			                               "' must be a table ([models.profiles." +
+			                               name + "])");
 		}
 		if (!valid_name(name)) {
-			return d.fail(pt.line, "invalid profile name '" + shorten(name) + "': " + kNameRule);
+			return d.fail(pt.line,
+			              "invalid profile name '" + shorten(name) + "': " + kNameRule);
 		}
 		const std::string where = "[models.profiles." + name + "]";
 		if (int rc = reject_unknown_keys(d, pt.table,
@@ -533,10 +552,10 @@ int parse_profiles(const Diag &d, const TomlValue &pv, std::vector<RouterProfile
 
 		RouterProfile p;
 		p.name = name;
-		bool     present = false;
-		bool     b       = false;
-		double   x       = 0.0;
-		uint32_t u       = 0u;
+		bool present = false;
+		bool b = false;
+		double x = 0.0;
+		uint32_t u = 0u;
 		int32_t s32 = 0;
 		if (int rc = get_bool(d, pt.table, "enable_thinking", b, present))
 			return rc;
@@ -550,7 +569,8 @@ int parse_profiles(const Diag &d, const TomlValue &pv, std::vector<RouterProfile
 			return rc;
 		if (present)
 			p.top_p = x;
-		if (int rc = get_uint(d, pt.table, "top_k", 0, static_cast<int64_t>(UINT32_MAX), u, present))
+		if (int rc = get_uint(d, pt.table, "top_k", 0, static_cast<int64_t>(UINT32_MAX), u,
+		                      present))
 			return rc;
 		if (present)
 			p.top_k = u;
@@ -571,7 +591,8 @@ int parse_profiles(const Diag &d, const TomlValue &pv, std::vector<RouterProfile
 			return rc;
 		if (present)
 			p.repeat_last_n = s32;
-		if (int rc = get_uint(d, pt.table, "max_tokens", 1, static_cast<int64_t>(UINT32_MAX), u, present))
+		if (int rc = get_uint(d, pt.table, "max_tokens", 1,
+		                      static_cast<int64_t>(UINT32_MAX), u, present))
 			return rc;
 		if (present)
 			p.max_tokens = u;
@@ -601,14 +622,11 @@ int parse_profiles(const Diag &d, const TomlValue &pv, std::vector<RouterProfile
 
 } /* namespace router_cfg_detail */
 
-int load_router_config(const std::string &toml_path,
-		       const std::string &models_dir,
-		       bool allow_auto_pull,
-		       RouterConfig &out,
-		       std::string *err)
+int load_router_config(const std::string &toml_path, const std::string &models_dir,
+                       bool allow_auto_pull, RouterConfig &out, std::string *err)
 {
 	RouterConfig cfg;
-	cfg.models_dir  = models_dir;
+	cfg.models_dir = models_dir;
 	cfg.config_path = toml_path;
 	if (const char *env = std::getenv("CINDER_AUTO_POLICY"); env && env[0] != '\0') {
 		AutoPolicy pol{};
@@ -630,11 +648,11 @@ int load_router_config(const std::string &toml_path,
 
 	if (const auto *bad = find_unknown_key(root, {"router", "models"})) {
 		return d.fail(bad->second.line, "unknown top-level key '" + bad->first +
-							   "' (expected [router] and [[models]])");
+		                                        "' (expected [router] and [[models]])");
 	}
 	LoadCtx ctx;
-	ctx.config_dir      = config_directory(toml_path);
-	ctx.models_dir      = models_dir;
+	ctx.config_dir = config_directory(toml_path);
+	ctx.models_dir = models_dir;
 	ctx.allow_auto_pull = allow_auto_pull;
 
 	if (const TomlValue *rv = root.find("router")) {
@@ -655,7 +673,8 @@ int load_router_config(const std::string &toml_path,
 			if (m.prefix_cache_disk.has_value() && *m.prefix_cache_disk &&
 			    cfg.prefix_cache_disk_mb == 0u) {
 				return d.fail(entry.find("prefix_cache_disk")->line,
-					      "'prefix_cache_disk = true' requires [router] prefix_cache_disk_mb > 0");
+				              "'prefix_cache_disk = true' requires [router] "
+				              "prefix_cache_disk_mb > 0");
 			}
 			if (m.kv_swap_disk.has_value() && *m.kv_swap_disk &&
 			    cfg.kv_swap_disk_mb == 0u) {
@@ -678,10 +697,9 @@ int load_router_config(const std::string &toml_path,
 
 void refresh_discovered_models_in_config(RouterConfig &cfg)
 {
-	cfg.models.erase(
-		std::remove_if(cfg.models.begin(), cfg.models.end(),
-		               [](const RouterModelConfig &m) { return m.discovered; }),
-		cfg.models.end());
+	cfg.models.erase(std::remove_if(cfg.models.begin(), cfg.models.end(),
+	                                [](const RouterModelConfig &m) { return m.discovered; }),
+	                 cfg.models.end());
 	if (!cfg.discover_cache || cfg.models_dir.empty())
 		return;
 	RouteLines routes;
@@ -698,7 +716,7 @@ bool resolve_router_model_name(const RouterConfig &cfg, std::string_view request
                                const RouterModelConfig *&out_model,
                                const RouterProfile *&out_profile, std::string *out_lora_name)
 {
-	out_model   = nullptr;
+	out_model = nullptr;
 	out_profile = nullptr;
 	if (out_lora_name)
 		out_lora_name->clear();
@@ -729,7 +747,7 @@ bool resolve_router_model_name(const RouterConfig &cfg, std::string_view request
 			continue;
 		for (const auto &p : m.profiles) {
 			if (p.name == prof) {
-				out_model   = &m;
+				out_model = &m;
 				out_profile = &p;
 				return true;
 			}

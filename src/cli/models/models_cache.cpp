@@ -22,15 +22,16 @@
 #include <fstream>
 #include <sstream>
 #include <string>
-#include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
 #include <vector>
 
-namespace cinder::cli {
+namespace cinder::cli
+{
 
-namespace models_detail {
+namespace models_detail
+{
 
 std::string parent_dir(const std::string &path)
 {
@@ -50,7 +51,8 @@ std::string parent_dir(const std::string &path)
 bool path_exists_any(const std::string &p)
 {
 	struct stat st{};
-	return !p.empty() && ::stat(p.c_str(), &st) == 0 && (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode));
+	return !p.empty() && ::stat(p.c_str(), &st) == 0 &&
+	       (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode));
 }
 
 bool path_exists_dir(const std::string &p)
@@ -73,7 +75,8 @@ int mkdir_p(const std::string &dir)
 	}
 	while (pos <= dir.size()) {
 		size_t next = dir.find('/', pos);
-		std::string part = (next == std::string::npos) ? dir.substr(pos) : dir.substr(pos, next - pos);
+		std::string part =
+			(next == std::string::npos) ? dir.substr(pos) : dir.substr(pos, next - pos);
 		if (!part.empty()) {
 			if (!cur.empty() && cur.back() != '/')
 				cur.push_back('/');
@@ -107,7 +110,8 @@ std::string format_human_bytes(uint64_t bytes)
 
 } /* namespace models_detail */
 
-namespace {
+namespace
+{
 
 using models_detail::lower_ascii;
 using models_detail::normalize_quant_selector;
@@ -233,10 +237,8 @@ bool auto_pull_disabled_by_env()
 }
 
 /* Entry path of the cached model for repo[:quant] pulled at exactly `rev`, or empty. */
-std::string find_cached_at_revision(const std::string &models_dir,
-				    const std::string &repo,
-				    const std::string &quant,
-				    const std::string &rev)
+std::string find_cached_at_revision(const std::string &models_dir, const std::string &repo,
+                                    const std::string &quant, const std::string &rev)
 {
 	const auto cached = list_cached_models(models_dir);
 	const std::string want = lower_ascii(quant.empty() ? repo : repo + ":" + quant);
@@ -285,7 +287,7 @@ int run_pull_stdout_to_stderr(const InstallPaths &paths, const std::vector<std::
 } /* namespace */
 
 std::string detect_cached_model_format(const std::string &model_dir,
-				       const std::string &manifest_format)
+                                       const std::string &manifest_format)
 {
 	if (manifest_format == "gguf")
 		return "GGUF";
@@ -337,7 +339,7 @@ std::vector<CachedModel> list_cached_models(const std::string &models_dir)
 		if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0)
 			continue;
 		const std::string dir_name = ent->d_name;
-		const std::string sub_dir  = models_dir + "/" + dir_name;
+		const std::string sub_dir = models_dir + "/" + dir_name;
 		struct stat st{};
 		if (::lstat(sub_dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode))
 			continue;
@@ -352,7 +354,7 @@ std::vector<CachedModel> list_cached_models(const std::string &models_dir)
 		if (json_parse(oss.str(), root) != 0 || !root.is_object())
 			continue;
 
-		const JsonValue *jid  = root.find("id");
+		const JsonValue *jid = root.find("id");
 		const JsonValue *jfmt = root.find("format");
 		if (!jid || !jid->is_string() || jid->as_string().empty())
 			continue;
@@ -362,16 +364,17 @@ std::vector<CachedModel> list_cached_models(const std::string &models_dir)
 		}
 
 		std::string rel_entry = ".";
-		if (const JsonValue *je = root.find("entry"); je && je->is_string() && !je->as_string().empty())
+		if (const JsonValue *je = root.find("entry");
+		    je && je->is_string() && !je->as_string().empty())
 			rel_entry = je->as_string();
 
 		if (rel_entry != "." && !is_safe_relative_path(rel_entry))
 			continue;
 
 		CachedModel m;
-		m.id         = jid->as_string();
-		m.dir_name   = dir_name;
-		m.format     = jfmt->as_string();
+		m.id = jid->as_string();
+		m.dir_name = dir_name;
+		m.format = jfmt->as_string();
 		m.weight_format = detect_cached_model_format(sub_dir, m.format);
 		m.entry_path = (rel_entry == ".") ? sub_dir : (sub_dir + "/" + rel_entry);
 		if (const JsonValue *jrev = root.find("revision"); jrev && jrev->is_string())
@@ -388,9 +391,8 @@ std::vector<CachedModel> list_cached_models(const std::string &models_dir)
 	}
 	::closedir(dp);
 
-	std::sort(out.begin(), out.end(), [](const CachedModel &a, const CachedModel &b) {
-		return a.id < b.id;
-	});
+	std::sort(out.begin(), out.end(),
+	          [](const CachedModel &a, const CachedModel &b) { return a.id < b.id; });
 	return out;
 }
 
@@ -433,12 +435,9 @@ std::string resolve_model_arg(const std::string &model_arg, const std::string &m
 	return {};
 }
 
-std::string resolve_or_pull_model_arg(const InstallPaths &paths,
-				      const std::string &model_arg,
-				      const std::string &models_dir,
-				      bool allow_auto_pull,
-				      bool *out_pull_attempted,
-				      std::string *err)
+std::string resolve_or_pull_model_arg(const InstallPaths &paths, const std::string &model_arg,
+                                      const std::string &models_dir, bool allow_auto_pull,
+                                      bool *out_pull_attempted, std::string *err)
 {
 	if (out_pull_attempted)
 		*out_pull_attempted = false;
@@ -454,12 +453,13 @@ std::string resolve_or_pull_model_arg(const InstallPaths &paths,
 	if (!parse_hf_model_ref(model_arg, repo, rev, quant))
 		return {};
 	const std::string quant_norm = normalize_quant_selector(quant);
-	const std::string base_ref   = quant_norm.empty() ? repo : repo + ":" + quant_norm;
+	const std::string base_ref = quant_norm.empty() ? repo : repo + ":" + quant_norm;
 
 	/* A pinned @rev is served from cache only when the cached copy is at that exact revision
 	 * (even under --no-pull); otherwise it is re-pulled below. Unpinned refs use any cached copy. */
-	resolved = rev.empty() ? (base_ref != model_arg ? resolve_model_arg(base_ref, models_dir) : std::string())
-			       : find_cached_at_revision(models_dir, repo, quant_norm, rev);
+	resolved = rev.empty() ? (base_ref != model_arg ? resolve_model_arg(base_ref, models_dir)
+	                                                : std::string())
+	                       : find_cached_at_revision(models_dir, repo, quant_norm, rev);
 	if (!resolved.empty())
 		return resolved;
 
@@ -469,9 +469,9 @@ std::string resolve_or_pull_model_arg(const InstallPaths &paths,
 	if (out_pull_attempted)
 		*out_pull_attempted = true;
 	std::fprintf(stderr,
-		     "cinder: model '%s' is not cached; pulling from Hugging Face "
-		     "(disable with --no-pull or CINDER_NO_AUTO_PULL=1)\n",
-		     model_arg.c_str());
+	             "cinder: model '%s' is not cached; pulling from Hugging Face "
+	             "(disable with --no-pull or CINDER_NO_AUTO_PULL=1)\n",
+	             model_arg.c_str());
 
 	std::vector<std::string> pull_args;
 	pull_args.push_back(rev.empty() ? repo : repo + "@" + rev);
@@ -484,29 +484,25 @@ std::string resolve_or_pull_model_arg(const InstallPaths &paths,
 	const int rc = run_pull_stdout_to_stderr(paths, pull_args);
 	if (rc != 0) {
 		set_err(err, "failed to pull '" + model_arg + "' from Hugging Face (exit " +
-				     std::to_string(rc) + ")");
+		                     std::to_string(rc) + ")");
 		return {};
 	}
 
 	resolved = rev.empty() ? resolve_model_arg(base_ref, models_dir)
-			       : find_cached_at_revision(models_dir, repo, quant_norm, rev);
+	                       : find_cached_at_revision(models_dir, repo, quant_norm, rev);
 	if (resolved.empty())
 		set_err(err, "pulled '" + model_arg + "' but could not locate it in " + models_dir);
 	return resolved;
 }
 
-int remove_cached_model(const std::string &models_dir,
-			const std::string &id,
-			std::string *err)
+int remove_cached_model(const std::string &models_dir, const std::string &id, std::string *err)
 {
 	if (models_dir.empty() || id.empty()) {
 		set_err(err, "models_dir and model id must be non-empty");
 		return -EINVAL;
 	}
-	if (id == "." || id == ".." || id[0] == '/' ||
-	    id.find("..") != std::string::npos ||
-	    id.find('\\') != std::string::npos ||
-	    id.find('\0') != std::string::npos) {
+	if (id == "." || id == ".." || id[0] == '/' || id.find("..") != std::string::npos ||
+	    id.find('\\') != std::string::npos || id.find('\0') != std::string::npos) {
 		set_err(err, "invalid model id (path traversal rejected): " + id);
 		return -EINVAL;
 	}
@@ -533,7 +529,8 @@ int remove_cached_model(const std::string &models_dir,
 		set_err(err, "cached model not found: " + id);
 		return -ENOENT;
 	}
-	if (!is_safe_relative_path(target_dir_name) || target_dir_name.find('/') != std::string::npos) {
+	if (!is_safe_relative_path(target_dir_name) ||
+	    target_dir_name.find('/') != std::string::npos) {
 		set_err(err, "unsafe cached directory name rejected: " + target_dir_name);
 		return -EINVAL;
 	}

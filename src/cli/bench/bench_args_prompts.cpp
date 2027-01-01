@@ -24,8 +24,10 @@
 #include <utility>
 #include <vector>
 
-namespace cinder::cli {
-namespace {
+namespace cinder::cli
+{
+namespace
+{
 
 bool parse_u32_strict(const std::string &s, uint32_t &out)
 {
@@ -81,11 +83,10 @@ std::vector<std::string> split_csv_dedup(std::string_view raw)
 	while (pos <= raw.size()) {
 		const size_t comma = raw.find(',', pos);
 		const std::string_view tok = (comma == std::string_view::npos)
-						     ? raw.substr(pos)
-						     : raw.substr(pos, comma - pos);
+		                                     ? raw.substr(pos)
+		                                     : raw.substr(pos, comma - pos);
 		const std::string trimmed = bench_detail::trim_ws(tok);
-		if (!trimmed.empty() &&
-		    std::find(out.begin(), out.end(), trimmed) == out.end()) {
+		if (!trimmed.empty() && std::find(out.begin(), out.end(), trimmed) == out.end()) {
 			out.push_back(trimmed);
 		}
 		if (comma == std::string_view::npos)
@@ -95,20 +96,17 @@ std::vector<std::string> split_csv_dedup(std::string_view raw)
 	return out;
 }
 
-bool parse_u32_csv(const char *flag,
-		   const std::string &raw,
-		   uint32_t min_val,
-		   uint32_t max_val,
-		   std::vector<uint32_t> &out,
-		   std::string &err)
+bool parse_u32_csv(const char *flag, const std::string &raw, uint32_t min_val, uint32_t max_val,
+                   std::vector<uint32_t> &out, std::string &err)
 {
 	out.clear();
 	size_t pos = 0u;
 	while (pos <= raw.size()) {
 		const size_t comma = raw.find(',', pos);
-		const std::string item = bench_detail::trim_ws((comma == std::string::npos)
-									 ? std::string_view(raw).substr(pos)
-									 : std::string_view(raw).substr(pos, comma - pos));
+		const std::string item = bench_detail::trim_ws(
+			(comma == std::string::npos)
+				? std::string_view(raw).substr(pos)
+				: std::string_view(raw).substr(pos, comma - pos));
 		uint32_t v = 0u;
 		if (!parse_u32_strict(item, v) || v < min_val || v > max_val) {
 			err = std::string(flag) + ": invalid value '" + item + "' (expected " +
@@ -141,19 +139,32 @@ const std::vector<std::string_view> &corpus_words()
 {
 	static const std::vector<std::string_view> kWords = []() {
 		static constexpr std::string_view kText =
-			"Modern computing systems combine unified host memory with high-bandwidth discrete accelerators "
-			"across peripheral interconnects to evaluate large transformer architectures efficiently. "
-			"During prompt processing, matrix multiplications saturate tensor cores while paged key-value "
-			"caches organize attention history into fixed blocks that minimize fragmentation and copy overhead. "
-			"During token generation, memory bandwidth governs latency per step as layer weights stream from "
-			"local graphics memory or unified system RAM into compact register tiles and shared scratchpads. "
-			"Careful scheduling overlaps host command submission with device kernel execution so bubbles remain "
-			"small across deep stacks of attention, normalization, gated linear recurrence, and mixture-of-experts "
-			"feedforward layers. Engineers measure prefill speed, time to first token, inter-token decode cadence, "
-			"and concurrent batch throughput across varied sequence lengths to validate algorithmic improvements, "
-			"quantization formats, and cache policies before deploying models to interactive developer workflows. "
-			"Observing steady progression across warm and cold runs reveals whether performance bottlenecks lie "
-			"in weight bandwidth, attention scaling, host dispatch overhead, or cross-device activation transfers. ";
+			"Modern computing systems combine unified host memory with high-bandwidth "
+			"discrete accelerators "
+			"across peripheral interconnects to evaluate large transformer "
+			"architectures efficiently. "
+			"During prompt processing, matrix multiplications saturate tensor cores "
+			"while paged key-value "
+			"caches organize attention history into fixed blocks that minimize "
+			"fragmentation and copy overhead. "
+			"During token generation, memory bandwidth governs latency per step as "
+			"layer weights stream from "
+			"local graphics memory or unified system RAM into compact register tiles "
+			"and shared scratchpads. "
+			"Careful scheduling overlaps host command submission with device kernel "
+			"execution so bubbles remain "
+			"small across deep stacks of attention, normalization, gated linear "
+			"recurrence, and mixture-of-experts "
+			"feedforward layers. Engineers measure prefill speed, time to first token, "
+			"inter-token decode cadence, "
+			"and concurrent batch throughput across varied sequence lengths to "
+			"validate algorithmic improvements, "
+			"quantization formats, and cache policies before deploying models to "
+			"interactive developer workflows. "
+			"Observing steady progression across warm and cold runs reveals whether "
+			"performance bottlenecks lie "
+			"in weight bandwidth, attention scaling, host dispatch overhead, or "
+			"cross-device activation transfers. ";
 		std::vector<std::string_view> words;
 		size_t i = 0u;
 		while (i < kText.size()) {
@@ -170,8 +181,8 @@ const std::vector<std::string_view> &corpus_words()
 	return kWords;
 }
 
-constexpr std::string_view kContinuationTail =
-	" Continue writing a detailed technical chronicle with numbered observations without stopping: 1.";
+constexpr std::string_view kContinuationTail = " Continue writing a detailed technical chronicle "
+					       "with numbered observations without stopping: 1.";
 
 std::string assemble_corpus_prompt(const std::string &prefix, size_t n_words, bool include_tail)
 {
@@ -196,9 +207,9 @@ double percentile_sorted(const std::vector<double> &sorted, double q)
 	if (sorted.size() == 1u)
 		return sorted[0];
 	const double pos = q * static_cast<double>(sorted.size() - 1u);
-	const size_t lo  = static_cast<size_t>(std::floor(pos));
-	const size_t hi  = std::min(sorted.size() - 1u, lo + 1u);
-	const double t   = pos - static_cast<double>(lo);
+	const size_t lo = static_cast<size_t>(std::floor(pos));
+	const size_t hi = std::min(sorted.size() - 1u, lo + 1u);
+	const double t = pos - static_cast<double>(lo);
 	return sorted[lo] * (1.0 - t) + sorted[hi] * t;
 }
 
@@ -214,7 +225,8 @@ int parse_bench_args(const std::vector<std::string> &args, BenchOptions &out, st
 
 	bool have_model = false;
 
-	auto take_value = [&](size_t &i, const std::string &arg, const std::string &flag_name, std::string &val) -> bool {
+	auto take_value = [&](size_t &i, const std::string &arg, const std::string &flag_name,
+	                      std::string &val) -> bool {
 		const size_t eq = arg.find('=');
 		if (eq != std::string::npos) {
 			val = arg.substr(eq + 1u);
@@ -228,12 +240,14 @@ int parse_bench_args(const std::vector<std::string> &args, BenchOptions &out, st
 		return true;
 	};
 
-	auto match_flag = [](const std::string &arg, const char *f1, const char *f2 = nullptr) -> bool {
+	auto match_flag = [](const std::string &arg, const char *f1,
+	                     const char *f2 = nullptr) -> bool {
 		auto check = [&](const char *f) {
 			if (!f)
 				return false;
 			const size_t n = std::strlen(f);
-			return arg == f || (arg.size() > n && arg.compare(0u, n, f) == 0 && arg[n] == '=');
+			return arg == f ||
+			       (arg.size() > n && arg.compare(0u, n, f) == 0 && arg[n] == '=');
 		};
 		return check(f1) || check(f2);
 	};
@@ -242,8 +256,8 @@ int parse_bench_args(const std::vector<std::string> &args, BenchOptions &out, st
 		const std::string &arg = args[i];
 		if (arg == "--") {
 			out.extra_args.insert(out.extra_args.end(),
-					      args.begin() + static_cast<std::ptrdiff_t>(i + 1u),
-					      args.end());
+			                      args.begin() + static_cast<std::ptrdiff_t>(i + 1u),
+			                      args.end());
 			break;
 		}
 		if (arg == "-h" || arg == "--help") {
@@ -282,7 +296,7 @@ int parse_bench_args(const std::vector<std::string> &args, BenchOptions &out, st
 				err = "model specified more than once";
 				return -EINVAL;
 			}
-			out.model  = val;
+			out.model = val;
 			have_model = true;
 		} else if (match_flag(arg, "--url")) {
 			if (!take_value(i, arg, "--url", val) || val.empty()) {
@@ -324,7 +338,7 @@ int parse_bench_args(const std::vector<std::string> &args, BenchOptions &out, st
 					return -EINVAL;
 				}
 			}
-			out.modes         = parsed;
+			out.modes = parsed;
 			out.mode_explicit = true;
 		} else if (match_flag(arg, "--kv-type")) {
 			if (!take_value(i, arg, "--kv-type", val))
@@ -343,12 +357,13 @@ int parse_bench_args(const std::vector<std::string> &args, BenchOptions &out, st
 					return -EINVAL;
 				}
 			}
-			out.kv_types         = parsed;
+			out.kv_types = parsed;
 			out.kv_type_explicit = true;
 		} else if (match_flag(arg, "-p", "--prompt-tokens")) {
 			if (!take_value(i, arg, "--prompt-tokens", val))
 				return -EINVAL;
-			if (!parse_u32_csv("--prompt-tokens", val, 1u, 1048576u, out.prompt_tokens, err))
+			if (!parse_u32_csv("--prompt-tokens", val, 1u, 1048576u, out.prompt_tokens,
+			                   err))
 				return -EINVAL;
 		} else if (match_flag(arg, "-n", "--gen-tokens")) {
 			if (!take_value(i, arg, "--gen-tokens", val))
@@ -370,7 +385,8 @@ int parse_bench_args(const std::vector<std::string> &args, BenchOptions &out, st
 		} else if (match_flag(arg, "-r", "--repeats")) {
 			if (!take_value(i, arg, "--repeats", val))
 				return -EINVAL;
-			if (!parse_u32_strict(val, out.repeats) || out.repeats == 0u || out.repeats > 1000u) {
+			if (!parse_u32_strict(val, out.repeats) || out.repeats == 0u ||
+			    out.repeats > 1000u) {
 				err = "invalid --repeats '" + val + "' (expected 1..1000)";
 				return -EINVAL;
 			}
@@ -378,7 +394,8 @@ int parse_bench_args(const std::vector<std::string> &args, BenchOptions &out, st
 			if (!take_value(i, arg, "--context-len", val))
 				return -EINVAL;
 			if (!parse_u32_strict(val, out.context_len) || out.context_len == 0u) {
-				err = "invalid --context-len '" + val + "' (expected positive integer)";
+				err = "invalid --context-len '" + val +
+				      "' (expected positive integer)";
 				return -EINVAL;
 			}
 		} else if (match_flag(arg, "--seed")) {
@@ -436,7 +453,7 @@ int parse_bench_args(const std::vector<std::string> &args, BenchOptions &out, st
 				err = "unexpected positional argument '" + arg + "'";
 				return -EINVAL;
 			}
-			out.model  = arg;
+			out.model = arg;
 			have_model = true;
 		} else {
 			err = "unknown option '" + arg + "'";
@@ -473,14 +490,16 @@ int parse_bench_args(const std::vector<std::string> &args, BenchOptions &out, st
 	}
 	if (!out.url.empty()) {
 		if (out.mode_explicit) {
-			err = "--mode cannot be combined with --url (target server is already configured)";
+			err = "--mode cannot be combined with --url (target server is already "
+			      "configured)";
 			return -EINVAL;
 		}
 		if (out.kv_type_explicit) {
-			err = "--kv-type cannot be combined with --url (target server is already configured)";
+			err = "--kv-type cannot be combined with --url (target server is already "
+			      "configured)";
 			return -EINVAL;
 		}
-		out.modes    = {"remote"};
+		out.modes = {"remote"};
 		out.kv_types = {"-"};
 	}
 	if (out.context_len > 0u) {
@@ -494,7 +513,9 @@ int parse_bench_args(const std::vector<std::string> &args, BenchOptions &out, st
 		    static_cast<uint64_t>(max_p) + static_cast<uint64_t>(max_n)) {
 			err = "--context-len (" + std::to_string(out.context_len) +
 			      ") is smaller than max prompt + gen tokens (" +
-			      std::to_string(static_cast<uint64_t>(max_p) + static_cast<uint64_t>(max_n)) + ")";
+			      std::to_string(static_cast<uint64_t>(max_p) +
+			                     static_cast<uint64_t>(max_n)) +
+			      ")";
 			return -EINVAL;
 		}
 	}
@@ -512,26 +533,27 @@ uint32_t resolve_bench_context_len(const BenchOptions &opts)
 		max_p = std::max(max_p, p);
 	for (uint32_t n : opts.gen_tokens)
 		max_n = std::max(max_n, n);
-	const uint64_t needed = static_cast<uint64_t>(max_p) + static_cast<uint64_t>(max_n) + 256ull;
+	const uint64_t needed =
+		static_cast<uint64_t>(max_p) + static_cast<uint64_t>(max_n) + 256ull;
 	return static_cast<uint32_t>(std::max<uint64_t>(2048ull, needed));
 }
 
 std::vector<BenchCellSpec> expand_bench_cells(const BenchOptions &opts)
 {
 	std::vector<BenchCellSpec> cells;
-	cells.reserve(opts.modes.size() * opts.kv_types.size() *
-		      opts.prompt_tokens.size() * opts.gen_tokens.size() * opts.concurrencies.size());
+	cells.reserve(opts.modes.size() * opts.kv_types.size() * opts.prompt_tokens.size() *
+	              opts.gen_tokens.size() * opts.concurrencies.size());
 	for (const auto &mode : opts.modes) {
 		for (const auto &kv : opts.kv_types) {
 			for (uint32_t p : opts.prompt_tokens) {
 				for (uint32_t n : opts.gen_tokens) {
 					for (uint32_t c : opts.concurrencies) {
 						BenchCellSpec cell;
-						cell.mode          = mode;
-						cell.kv_type       = kv;
+						cell.mode = mode;
+						cell.kv_type = kv;
 						cell.prompt_tokens = p;
-						cell.gen_tokens    = n;
-						cell.concurrency   = c;
+						cell.gen_tokens = n;
+						cell.concurrency = c;
 						cells.push_back(std::move(cell));
 					}
 				}
@@ -541,18 +563,18 @@ std::vector<BenchCellSpec> expand_bench_cells(const BenchOptions &opts)
 	return cells;
 }
 
-std::string build_synthetic_prompt_estimated(uint32_t target_tokens,
-					     double chars_per_token,
-					     uint64_t seed,
-					     bool warm_prefix,
-					     uint64_t nonce_seq,
-					     uint32_t worker_idx)
+std::string build_synthetic_prompt_estimated(uint32_t target_tokens, double chars_per_token,
+                                             uint64_t seed, bool warm_prefix, uint64_t nonce_seq,
+                                             uint32_t worker_idx)
 {
 	const double cpt = std::clamp(chars_per_token, 1.5, 8.0);
 	const std::string pfx = prompt_prefix(seed, warm_prefix, nonce_seq, worker_idx);
-	const double target_chars = static_cast<double>(std::max<uint32_t>(target_tokens, 1u)) * cpt;
-	const bool use_tail = target_chars > static_cast<double>(pfx.size() + kContinuationTail.size() + 16u);
-	const double overhead = static_cast<double>(pfx.size() + (use_tail ? kContinuationTail.size() : 0u));
+	const double target_chars =
+		static_cast<double>(std::max<uint32_t>(target_tokens, 1u)) * cpt;
+	const bool use_tail =
+		target_chars > static_cast<double>(pfx.size() + kContinuationTail.size() + 16u);
+	const double overhead =
+		static_cast<double>(pfx.size() + (use_tail ? kContinuationTail.size() : 0u));
 	if (target_chars <= overhead) {
 		if (target_tokens <= 4u)
 			return "Hello";
@@ -575,12 +597,9 @@ std::string build_synthetic_prompt_estimated(uint32_t target_tokens,
 	return out;
 }
 
-std::string build_synthetic_prompt_exact(const cinder::Tokenizer &tok,
-					 uint32_t target_tokens,
-					 uint64_t seed,
-					 bool warm_prefix,
-					 uint64_t nonce_seq,
-					 uint32_t worker_idx)
+std::string build_synthetic_prompt_exact(const cinder::Tokenizer &tok, uint32_t target_tokens,
+                                         uint64_t seed, bool warm_prefix, uint64_t nonce_seq,
+                                         uint32_t worker_idx)
 {
 	const uint32_t want = std::max<uint32_t>(target_tokens, 1u);
 	const std::string pfx = prompt_prefix(seed, warm_prefix, nonce_seq, worker_idx);
@@ -613,7 +632,8 @@ std::string build_synthetic_prompt_exact(const cinder::Tokenizer &tok,
 	}
 
 	std::string best = assemble_corpus_prompt(pfx, lo, use_tail);
-	size_t best_diff = (count_toks(best) > want) ? (count_toks(best) - want) : (want - count_toks(best));
+	size_t best_diff =
+		(count_toks(best) > want) ? (count_toks(best) - want) : (want - count_toks(best));
 
 	while (lo <= hi) {
 		const size_t mid = lo + (hi - lo) / 2u;
@@ -622,7 +642,7 @@ std::string build_synthetic_prompt_exact(const cinder::Tokenizer &tok,
 		const size_t diff = (n > want) ? (n - want) : (want - n);
 		if (diff < best_diff) {
 			best_diff = diff;
-			best      = std::move(cand);
+			best = std::move(cand);
 			if (diff == 0u)
 				return best;
 		}
@@ -645,8 +665,8 @@ int parse_cinder_infer_stats_line(std::string_view stderr_text, ParsedInferStats
 	while (pos < stderr_text.size()) {
 		const size_t nl = stderr_text.find('\n', pos);
 		std::string_view line = (nl == std::string_view::npos)
-						? stderr_text.substr(pos)
-						: stderr_text.substr(pos, nl - pos);
+		                                ? stderr_text.substr(pos)
+		                                : stderr_text.substr(pos, nl - pos);
 		if (!line.empty() && line.back() == '\r')
 			line.remove_suffix(1u);
 		if (line.find("[cinder-infer]") != std::string_view::npos &&
@@ -661,23 +681,25 @@ int parse_cinder_infer_stats_line(std::string_view stderr_text, ParsedInferStats
 		return -ENOENT;
 
 	bool has_prompt = false;
-	bool has_gen    = false;
-	bool has_pp     = false;
-	bool has_tg     = false;
+	bool has_gen = false;
+	bool has_pp = false;
+	bool has_tg = false;
 
 	size_t i = 0u;
 	while (i < matched_line.size()) {
-		while (i < matched_line.size() && std::isspace(static_cast<unsigned char>(matched_line[i])))
+		while (i < matched_line.size() &&
+		       std::isspace(static_cast<unsigned char>(matched_line[i])))
 			++i;
 		const size_t start = i;
-		while (i < matched_line.size() && !std::isspace(static_cast<unsigned char>(matched_line[i])))
+		while (i < matched_line.size() &&
+		       !std::isspace(static_cast<unsigned char>(matched_line[i])))
 			++i;
 		const std::string_view tok = matched_line.substr(start, i - start);
 		const size_t eq = tok.find('=');
 		if (eq == std::string_view::npos || eq == 0u || eq + 1u >= tok.size())
 			continue;
 		const std::string_view k = tok.substr(0u, eq);
-		const std::string      v(tok.substr(eq + 1u));
+		const std::string v(tok.substr(eq + 1u));
 
 		if (k == "mode") {
 			out.mode = v;

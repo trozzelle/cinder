@@ -14,8 +14,10 @@
 #include <string_view>
 #include <utility>
 
-namespace cinder::cli {
-namespace {
+namespace cinder::cli
+{
+namespace
+{
 
 bool absent(const JsonValue &obj, const char *key)
 {
@@ -26,8 +28,8 @@ bool absent(const JsonValue &obj, const char *key)
 JsonValue text_part(const std::string &text)
 {
 	JsonValue part = JsonValue::make_object();
-	part["type"]   = "text";
-	part["text"]   = text;
+	part["type"] = "text";
+	part["text"] = text;
 	return part;
 }
 
@@ -39,22 +41,25 @@ std::string with_prompt(const std::string &prompt, const std::string &existing)
 void prepend_openai_system(JsonValue &body, const std::string &prompt)
 {
 	auto &obj = body.as_object();
-	auto  it  = obj.find("messages");
+	auto it = obj.find("messages");
 	if (it == obj.end() || !it->second.is_array())
 		return;
 	JsonValue::Array &msgs = it->second.as_array();
 
 	if (!msgs.empty() && msgs.front().is_object()) {
-		JsonValue       &first = msgs.front();
-		const JsonValue *role  = first.find("role");
-		if (role && role->is_string() && (role->as_string() == "system" || role->as_string() == "developer")) {
+		JsonValue &first = msgs.front();
+		const JsonValue *role = first.find("role");
+		if (role && role->is_string() &&
+		    (role->as_string() == "system" || role->as_string() == "developer")) {
 			const JsonValue *content = first.find("content");
 			if (content && content->is_string()) {
-				const std::string merged = with_prompt(prompt, content->as_string());
-				first["content"]         = merged;
+				const std::string merged =
+					with_prompt(prompt, content->as_string());
+				first["content"] = merged;
 			} else if (content && content->is_array()) {
-				first["content"].as_array().insert(first["content"].as_array().begin(),
-								   text_part(prompt + "\n\n"));
+				first["content"].as_array().insert(
+					first["content"].as_array().begin(),
+					text_part(prompt + "\n\n"));
 			} else {
 				first["content"] = prompt;
 			}
@@ -62,7 +67,7 @@ void prepend_openai_system(JsonValue &body, const std::string &prompt)
 		}
 	}
 	JsonValue sys = JsonValue::make_object();
-	sys["role"]    = "system";
+	sys["role"] = "system";
 	sys["content"] = prompt;
 	msgs.insert(msgs.begin(), std::move(sys));
 }
@@ -74,7 +79,7 @@ void prepend_anthropic_system(JsonValue &body, const std::string &prompt)
 		body["system"] = prompt;
 	} else if (sys->is_string()) {
 		const std::string merged = with_prompt(prompt, sys->as_string());
-		body["system"]           = merged;
+		body["system"] = merged;
 	} else if (sys->is_array()) {
 		auto &arr = body["system"].as_array();
 		arr.insert(arr.begin(), text_part(prompt + "\n\n"));
@@ -88,7 +93,7 @@ void prepend_responses_instructions(JsonValue &body, const std::string &prompt)
 		body["instructions"] = prompt;
 	} else if (ins->is_string()) {
 		const std::string merged = with_prompt(prompt, ins->as_string());
-		body["instructions"]     = merged;
+		body["instructions"] = merged;
 	}
 }
 
@@ -98,8 +103,8 @@ void set_reasoning_effort_str(JsonValue &body, const std::string &effort)
 {
 	const JsonValue *reasoning = body.find("reasoning");
 	if (!reasoning || reasoning->is_null()) {
-		JsonValue r       = JsonValue::make_object();
-		r["effort"]       = effort;
+		JsonValue r = JsonValue::make_object();
+		r["effort"] = effort;
 		body["reasoning"] = std::move(r);
 	} else if (reasoning->is_object() && absent(*reasoning, "effort")) {
 		body["reasoning"]["effort"] = effort;
@@ -195,10 +200,8 @@ void apply_ollama_overlay(const RouterProfile &profile, bool is_generate, JsonVa
 
 } /* namespace */
 
-void apply_profile_overlay(const RouterProfile &profile,
-			   const std::string &canonical_model_id,
-			   ProfileApiDialect dialect,
-			   JsonValue &body)
+void apply_profile_overlay(const RouterProfile &profile, const std::string &canonical_model_id,
+                           ProfileApiDialect dialect, JsonValue &body)
 {
 	if (!body.is_object())
 		return;
@@ -303,7 +306,8 @@ void apply_profile_overlay(const RouterProfile &profile,
 		body["typical_p"] = *profile.typical_p;
 	if (profile.repeat_last_n && absent(body, "repeat_last_n"))
 		body["repeat_last_n"] = static_cast<int64_t>(*profile.repeat_last_n);
-	if (profile.max_tokens && absent(body, "max_tokens") && absent(body, "max_completion_tokens"))
+	if (profile.max_tokens && absent(body, "max_tokens") &&
+	    absent(body, "max_completion_tokens"))
 		body["max_tokens"] = static_cast<int64_t>(*profile.max_tokens);
 	if (profile.presence_penalty && absent(body, "presence_penalty"))
 		body["presence_penalty"] = *profile.presence_penalty;

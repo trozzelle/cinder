@@ -27,22 +27,26 @@
 #include <utility>
 #include <vector>
 
-namespace cinder::cli {
-namespace {
+namespace cinder::cli
+{
+namespace
+{
 
 using models_detail::format_human_bytes;
 using models_detail::pull_hf_model_impl;
 
 void print_pull_usage()
 {
-	std::printf(
-		"Usage: cinder pull <owner/repo[@rev]> [options]\n"
-		"\n"
-		"Options:\n"
-		"  --file <pattern>   Select GGUF file/quant pattern (required when multiple quants exist)\n"
-		"  --dir <path>       Override local model cache directory (default: $CINDER_MODELS_DIR or ~/.cache/cinder/models)\n"
-		"  --token <token>    Hugging Face auth token (or set HF_TOKEN / ~/.cache/huggingface/token)\n"
-		"  -h, --help         Show this help\n");
+	std::printf("Usage: cinder pull <owner/repo[@rev]> [options]\n"
+	            "\n"
+	            "Options:\n"
+	            "  --file <pattern>   Select GGUF file/quant pattern (required when multiple "
+	            "quants exist)\n"
+	            "  --dir <path>       Override local model cache directory (default: "
+	            "$CINDER_MODELS_DIR or ~/.cache/cinder/models)\n"
+	            "  --token <token>    Hugging Face auth token (or set HF_TOKEN / "
+	            "~/.cache/huggingface/token)\n"
+	            "  -h, --help         Show this help\n");
 }
 
 void print_models_usage()
@@ -103,12 +107,12 @@ cinder::HardwareProfile probe_cli_hardware(bool skip_hip)
 			hip_avail = true;
 			if (tel.has_mem && tel.vram_total_bytes > 0u) {
 				hip_total = tel.vram_total_bytes;
-				hip_free  = (tel.vram_total_bytes > tel.vram_used_bytes)
-						    ? (tel.vram_total_bytes - tel.vram_used_bytes)
-						    : 0u;
+				hip_free = (tel.vram_total_bytes > tel.vram_used_bytes)
+				                   ? (tel.vram_total_bytes - tel.vram_used_bytes)
+				                   : 0u;
 			} else {
 				hip_total = 32ull * 1024ull * 1024ull * 1024ull;
-				hip_free  = hip_total;
+				hip_free = hip_total;
 			}
 			hip_dart = tel.dart_pool_bytes;
 		}
@@ -172,10 +176,10 @@ int cmd_pull(const InstallPaths &paths, const std::vector<std::string> &args)
 	}
 
 	PullModelOptions opts;
-	opts.repo_spec               = repo_spec;
-	opts.file_pattern            = file_pattern;
-	opts.models_dir              = models_dir;
-	opts.token                   = cli_token;
+	opts.repo_spec = repo_spec;
+	opts.file_pattern = file_pattern;
+	opts.models_dir = models_dir;
+	opts.token = cli_token;
 	opts.install_signal_handlers = true;
 
 	CachedModel meta;
@@ -193,7 +197,8 @@ int cmd_pull(const InstallPaths &paths, const std::vector<std::string> &args)
 		std::fprintf(stderr, "\nRe-run with --file, for example:\n");
 		const size_t n_ex = std::min<size_t>(choices.size(), 2u);
 		for (size_t i = 0u; i < n_ex; ++i)
-			std::fprintf(stderr, "  cinder pull %s --file '%s'\n", repo_spec.c_str(), choices[i].c_str());
+			std::fprintf(stderr, "  cinder pull %s --file '%s'\n", repo_spec.c_str(),
+			             choices[i].c_str());
 		return 1;
 	}
 	if (rc != 0) {
@@ -201,11 +206,8 @@ int cmd_pull(const InstallPaths &paths, const std::vector<std::string> &args)
 		return 1;
 	}
 
-	std::printf("Pulled %s (%s, %s)\nPath: %s\n",
-		    meta.id.c_str(),
-		    meta.weight_format.c_str(),
-		    format_human_bytes(meta.total_bytes).c_str(),
-		    meta.entry_path.c_str());
+	std::printf("Pulled %s (%s, %s)\nPath: %s\n", meta.id.c_str(), meta.weight_format.c_str(),
+	            format_human_bytes(meta.total_bytes).c_str(), meta.entry_path.c_str());
 	return 0;
 }
 
@@ -232,7 +234,8 @@ int cmd_models(const InstallPaths &paths, const std::vector<std::string> &args)
 		} else if (a == "--fit") {
 			show_fit = true;
 		} else if (a == "--auto-policy") {
-			if (i + 1u >= args.size() || !cinder::parse_auto_policy(args[i + 1u], policy)) {
+			if (i + 1u >= args.size() ||
+			    !cinder::parse_auto_policy(args[i + 1u], policy)) {
 				const std::string policy_list =
 					join_canonical_names(canonical_auto_policy_names());
 				std::fprintf(stderr,
@@ -263,14 +266,16 @@ int cmd_models(const InstallPaths &paths, const std::vector<std::string> &args)
 		} else if (target_id.empty()) {
 			target_id = a;
 		} else {
-			std::fprintf(stderr, "cinder models: unexpected argument '%s'\n", a.c_str());
+			std::fprintf(stderr, "cinder models: unexpected argument '%s'\n",
+			             a.c_str());
 			return 2;
 		}
 	}
 
 	if (subcmd == "list") {
 		if (!target_id.empty()) {
-			std::fprintf(stderr, "cinder models list: unexpected argument '%s'\n", target_id.c_str());
+			std::fprintf(stderr, "cinder models list: unexpected argument '%s'\n",
+			             target_id.c_str());
 			return 2;
 		}
 		const auto models = list_cached_models(models_dir);
@@ -285,26 +290,28 @@ int cmd_models(const InstallPaths &paths, const std::vector<std::string> &args)
 			JsonValue arr = JsonValue::make_array();
 			for (const auto &m : models) {
 				JsonValue o = JsonValue::make_object();
-				o["id"]            = m.id;
-				o["dir_name"]      = m.dir_name;
-				o["format"]        = m.format;
+				o["id"] = m.id;
+				o["dir_name"] = m.dir_name;
+				o["format"] = m.format;
 				o["weight_format"] = m.weight_format;
-				o["entry_path"]    = m.entry_path;
-				o["revision"]      = m.revision;
-				o["total_bytes"]   = static_cast<int64_t>(m.total_bytes);
-				o["pulled_at"]     = m.pulled_at;
+				o["entry_path"] = m.entry_path;
+				o["revision"] = m.revision;
+				o["total_bytes"] = static_cast<int64_t>(m.total_bytes);
+				o["pulled_at"] = m.pulled_at;
 				if (show_fit) {
 					cinder::ModelFootprint fp;
 					std::string ferr;
-					if (cinder::inspect_model_footprint(m.entry_path,
-									    cinder::KvCacheType::F16,
-									    cinder::KvCacheType::F16,
-									    fp, &ferr) == 0) {
+					if (cinder::inspect_model_footprint(
+						    m.entry_path, cinder::KvCacheType::F16,
+						    cinder::KvCacheType::F16, fp, &ferr) == 0) {
 						cinder::FitRequest freq;
 						freq.policy = policy;
-						const cinder::FitPlan plan = cinder::plan_model_fit(fp, hw, freq);
+						const cinder::FitPlan plan =
+							cinder::plan_model_fit(fp, hw, freq);
 						JsonValue fit_obj;
-						if (json_parse(cinder::format_fit_plan_json(fp, hw, plan), fit_obj) == 0)
+						if (json_parse(cinder::format_fit_plan_json(fp, hw,
+						                                            plan),
+						               fit_obj) == 0)
 							o["fit"] = std::move(fit_obj);
 					} else {
 						o["fit_error"] = ferr;
@@ -320,8 +327,8 @@ int cmd_models(const InstallPaths &paths, const std::vector<std::string> &args)
 
 		if (models.empty()) {
 			std::printf("No cached models in %s\n"
-				    "Pull one with: cinder pull <owner/repo>\n",
-				    models_dir.c_str());
+			            "Pull one with: cinder pull <owner/repo>\n",
+			            models_dir.c_str());
 			return 0;
 		}
 
@@ -330,48 +337,48 @@ int cmd_models(const InstallPaths &paths, const std::vector<std::string> &args)
 			id_w = std::max(id_w, m.id.size());
 		if (show_fit) {
 			std::printf("%-*s  %-6s  %-10s  %-5s  %-12s  %-7s  %s\n",
-				    static_cast<int>(id_w), "ID", "FORMAT", "SIZE", "FIT", "MODE", "CTX", "REASON");
+			            static_cast<int>(id_w), "ID", "FORMAT", "SIZE", "FIT", "MODE",
+			            "CTX", "REASON");
 			for (const auto &m : models) {
 				cinder::ModelFootprint fp;
 				std::string ferr;
-				if (cinder::inspect_model_footprint(m.entry_path,
-								    cinder::KvCacheType::F16,
-								    cinder::KvCacheType::F16,
-								    fp, &ferr) == 0) {
+				if (cinder::inspect_model_footprint(
+					    m.entry_path, cinder::KvCacheType::F16,
+					    cinder::KvCacheType::F16, fp, &ferr) == 0) {
 					cinder::FitRequest freq;
 					freq.policy = policy;
-					const cinder::FitPlan plan = cinder::plan_model_fit(fp, hw, freq);
-					const std::string ctx_str = plan.fits
-									    ? std::to_string(plan.resolved_context_len)
-									    : "-";
+					const cinder::FitPlan plan =
+						cinder::plan_model_fit(fp, hw, freq);
+					const std::string ctx_str =
+						plan.fits
+							? std::to_string(plan.resolved_context_len)
+							: "-";
 					std::printf("%-*s  %-6s  %-10s  %-5s  %-12s  %-7s  %s\n",
-						    static_cast<int>(id_w),
-						    m.id.c_str(),
-						    m.weight_format.c_str(),
-						    format_human_bytes(m.total_bytes).c_str(),
-						    plan.fits ? "yes" : "no",
-						    plan.fits ? cinder::fit_exec_mode_name(plan.chosen_mode) : "-",
-						    ctx_str.c_str(),
-						    plan.reason.c_str());
+					            static_cast<int>(id_w), m.id.c_str(),
+					            m.weight_format.c_str(),
+					            format_human_bytes(m.total_bytes).c_str(),
+					            plan.fits ? "yes" : "no",
+					            plan.fits ? cinder::fit_exec_mode_name(
+									plan.chosen_mode)
+					                      : "-",
+					            ctx_str.c_str(), plan.reason.c_str());
 				} else {
 					std::printf("%-*s  %-6s  %-10s  %-5s  %-12s  %-7s  %s\n",
-						    static_cast<int>(id_w),
-						    m.id.c_str(),
-						    m.weight_format.c_str(),
-						    format_human_bytes(m.total_bytes).c_str(),
-						    "err", "-", "-", ferr.c_str());
+					            static_cast<int>(id_w), m.id.c_str(),
+					            m.weight_format.c_str(),
+					            format_human_bytes(m.total_bytes).c_str(),
+					            "err", "-", "-", ferr.c_str());
 				}
 			}
 			return 0;
 		}
-		std::printf("%-*s  %-6s  %-10s  %s\n", static_cast<int>(id_w), "ID", "FORMAT", "SIZE", "PATH");
+		std::printf("%-*s  %-6s  %-10s  %s\n", static_cast<int>(id_w), "ID", "FORMAT",
+		            "SIZE", "PATH");
 		for (const auto &m : models) {
-			std::printf("%-*s  %-6s  %-10s  %s\n",
-				    static_cast<int>(id_w),
-				    m.id.c_str(),
-				    m.weight_format.c_str(),
-				    format_human_bytes(m.total_bytes).c_str(),
-				    m.entry_path.c_str());
+			std::printf("%-*s  %-6s  %-10s  %s\n", static_cast<int>(id_w), m.id.c_str(),
+			            m.weight_format.c_str(),
+			            format_human_bytes(m.total_bytes).c_str(),
+			            m.entry_path.c_str());
 		}
 		return 0;
 	}
@@ -383,7 +390,8 @@ int cmd_models(const InstallPaths &paths, const std::vector<std::string> &args)
 		}
 		const std::string resolved = resolve_model_arg(target_id, models_dir);
 		if (resolved.empty()) {
-			std::fprintf(stderr, "cinder models path: model not found: %s\n", target_id.c_str());
+			std::fprintf(stderr, "cinder models path: model not found: %s\n",
+			             target_id.c_str());
 			return 1;
 		}
 		std::printf("%s\n", resolved.c_str());
@@ -457,7 +465,9 @@ int cmd_info(const InstallPaths &paths, const std::vector<std::string> &args)
 				char *end = nullptr;
 				unsigned long n = std::strtoul(v.c_str(), &end, 10);
 				if (!end || *end != '\0' || n == 0ul || n > 0xFFFFFFFFul) {
-					std::fprintf(stderr, "cinder info: invalid --context-len '%s'\n", v.c_str());
+					std::fprintf(stderr,
+					             "cinder info: invalid --context-len '%s'\n",
+					             v.c_str());
 					return 2;
 				}
 				freq.requested_context_len = static_cast<uint32_t>(n);
@@ -489,12 +499,14 @@ int cmd_info(const InstallPaths &paths, const std::vector<std::string> &args)
 			char *end = nullptr;
 			unsigned long n = std::strtoul(v.c_str(), &end, 10);
 			if (!end || *end != '\0' || n == 0ul || n > 16ul) {
-				std::fprintf(stderr, "cinder info: invalid --max-batch-size '%s'\n", v.c_str());
+				std::fprintf(stderr, "cinder info: invalid --max-batch-size '%s'\n",
+				             v.c_str());
 				return 2;
 			}
 			freq.max_batch_size = static_cast<uint32_t>(n);
 		} else if (!a.empty() && a[0] == '-') {
-			std::fprintf(stderr, "cinder info: unknown or incomplete option '%s'\n", a.c_str());
+			std::fprintf(stderr, "cinder info: unknown or incomplete option '%s'\n",
+			             a.c_str());
 			return 2;
 		} else if (model_arg.empty()) {
 			model_arg = a;
@@ -512,7 +524,8 @@ int cmd_info(const InstallPaths &paths, const std::vector<std::string> &args)
 
 	const std::string resolved = resolve_model_arg(model_arg, models_dir);
 	if (resolved.empty()) {
-		std::fprintf(stderr, "cinder info: model not found locally or in cache: %s\n", model_arg.c_str());
+		std::fprintf(stderr, "cinder info: model not found locally or in cache: %s\n",
+		             model_arg.c_str());
 		return 1;
 	}
 
@@ -555,9 +568,8 @@ int cmd_info(const InstallPaths &paths, const std::vector<std::string> &args)
 		}
 	}
 	const cinder::FitPlan plan = cinder::plan_model_fit(fp, hw, freq);
-	const std::string out = json_out
-					? (cinder::format_fit_plan_json(fp, hw, plan) + "\n")
-					: cinder::format_fit_plan_text(model_arg, fp, hw, plan);
+	const std::string out = json_out ? (cinder::format_fit_plan_json(fp, hw, plan) + "\n")
+	                                 : cinder::format_fit_plan_text(model_arg, fp, hw, plan);
 	std::fwrite(out.data(), 1u, out.size(), stdout);
 	return plan.fits ? 0 : 3;
 }

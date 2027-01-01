@@ -36,14 +36,17 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 #ifdef __APPLE__
 #include <sys/sysctl.h>
 #endif
 extern char **environ;
 
-namespace cinder::cli {
-namespace {
+namespace cinder::cli
+{
+namespace
+{
 
 using bench_detail::is_local_http_url;
 using bench_detail::set_err;
@@ -54,8 +57,8 @@ std::vector<std::string> build_engine_child_env(const InstallPaths &paths)
 {
 	std::vector<std::string> env_strs;
 	bool has_hip_lib = false;
-	bool has_hsaco   = false;
-	bool has_sock    = false;
+	bool has_hsaco = false;
+	bool has_sock = false;
 	if (environ != nullptr) {
 		for (char **ep = environ; *ep != nullptr; ++ep) {
 			const std::string_view kv(*ep);
@@ -93,33 +96,27 @@ std::vector<std::string> build_engine_child_env(const InstallPaths &paths)
 	return env_strs;
 }
 
-class InferBenchDriver final : public BenchDriver {
+class InferBenchDriver final : public BenchDriver
+{
 public:
-	InferBenchDriver(const InstallPaths &paths,
-			 const BenchOptions &opts,
-			 const std::string &resolved_model_path,
-			 const volatile sig_atomic_t *cancel_flag,
-			 const std::string &infer_bin_override)
-		: paths_(paths),
-		  opts_(opts),
-		  resolved_model_path_(resolved_model_path),
-		  cancel_flag_(cancel_flag),
-		  infer_bin_override_(infer_bin_override)
+	InferBenchDriver(const InstallPaths &paths, const BenchOptions &opts,
+	                 const std::string &resolved_model_path,
+	                 const volatile sig_atomic_t *cancel_flag,
+	                 const std::string &infer_bin_override)
+	    : paths_(paths), opts_(opts), resolved_model_path_(resolved_model_path),
+	      cancel_flag_(cancel_flag), infer_bin_override_(infer_bin_override)
 	{
 	}
 
-	int prepare_cell(const std::string &mode,
-			 const std::string &kv_type,
-			 uint32_t /*max_concurrency*/,
-			 uint32_t context_len,
-			 BenchCellContext &ctx,
-			 std::string *err) override
+	int prepare_cell(const std::string &mode, const std::string &kv_type,
+	                 uint32_t /*max_concurrency*/, uint32_t context_len, BenchCellContext &ctx,
+	                 std::string *err) override
 	{
-		ctx          = BenchCellContext{};
+		ctx = BenchCellContext{};
 		context_len_ = context_len;
 		const std::string bin = infer_bin_override_.empty()
-						? find_libexec_binary(paths_, "cinder-infer")
-						: infer_bin_override_;
+		                                ? find_libexec_binary(paths_, "cinder-infer")
+		                                : infer_bin_override_;
 		if (::access(bin.c_str(), X_OK) != 0) {
 			set_err(err, "cinder-infer executable not found or not executable: " + bin);
 			return -ENOENT;
@@ -139,36 +136,45 @@ public:
 		DaemonTelemetry dt;
 		if (probe_macrdnad(default_socket_path(), &dt, 1000) == 0) {
 			ctx.has_gpu_telemetry = true;
-			ctx.gpu_telemetry     = dt;
+			ctx.gpu_telemetry = dt;
 		}
 		return 0;
 	}
 
-	int run_iteration(const BenchRequest &req,
-			  BenchIterationResult &out,
-			  std::string *err) override
+	int run_iteration(const BenchRequest &req, BenchIterationResult &out,
+	                  std::string *err) override
 	{
 		out = BenchIterationResult{};
 		const std::string bin = infer_bin_override_.empty()
-						? find_libexec_binary(paths_, "cinder-infer")
-						: infer_bin_override_;
-		const std::string prompt = req.prompts.empty() ? std::string("Hello") : req.prompts[0];
+		                                ? find_libexec_binary(paths_, "cinder-infer")
+		                                : infer_bin_override_;
+		const std::string prompt =
+			req.prompts.empty() ? std::string("Hello") : req.prompts[0];
 		if (prompt.size() > 256u * 1024u) {
-			set_err(err, "prompt exceeds --driver infer argv size limit (256 KiB); use --driver serve for long prompts");
+			set_err(err, "prompt exceeds --driver infer argv size limit (256 KiB); use "
+			             "--driver serve for long prompts");
 			return -E2BIG;
 		}
 
 		std::vector<std::string> argv_strs = {
 			bin,
-			"--model", resolved_model_path_,
-			"--mode", req.mode,
-			"--kv-type", req.kv_type,
-			"--context-len", std::to_string(context_len_),
-			"--max-tokens", std::to_string(req.target_gen_tokens),
-			"--temp", "0",
-			"--seed", std::to_string(req.seed),
+			"--model",
+			resolved_model_path_,
+			"--mode",
+			req.mode,
+			"--kv-type",
+			req.kv_type,
+			"--context-len",
+			std::to_string(context_len_),
+			"--max-tokens",
+			std::to_string(req.target_gen_tokens),
+			"--temp",
+			"0",
+			"--seed",
+			std::to_string(req.seed),
 			"--no-chat",
-			"--prompt", prompt,
+			"--prompt",
+			prompt,
 		};
 		for (const auto &a : opts_.extra_args)
 			argv_strs.push_back(a);
@@ -240,7 +246,8 @@ public:
 			while (::waitpid(child, &st, 0) < 0 && errno == EINTR) {}
 		};
 
-		const auto deadline = BenchClock::now() + std::chrono::seconds(opts_.request_timeout_sec);
+		const auto deadline =
+			BenchClock::now() + std::chrono::seconds(opts_.request_timeout_sec);
 		std::string captured;
 		char buf[4096];
 		bool eof = false;
@@ -255,11 +262,13 @@ public:
 			if (BenchClock::now() >= deadline) {
 				::close(pipefd[0]);
 				kill_and_reap();
-				set_err(err, "cinder-infer timed out after " + std::to_string(opts_.request_timeout_sec) + "s");
+				set_err(err, "cinder-infer timed out after " +
+				                     std::to_string(opts_.request_timeout_sec) +
+				                     "s");
 				return -ETIMEDOUT;
 			}
 			struct pollfd pfd{};
-			pfd.fd     = pipefd[0];
+			pfd.fd = pipefd[0];
 			pfd.events = POLLIN;
 			const int pr = ::poll(&pfd, 1, 50);
 			if (pr < 0) {
@@ -294,7 +303,8 @@ public:
 				msg += " (signal " + std::to_string(WTERMSIG(status)) + ")";
 			const std::string tail = trim_ws(captured);
 			if (!tail.empty())
-				msg += ": " + tail.substr(tail.size() > 512u ? tail.size() - 512u : 0u);
+				msg += ": " +
+				       tail.substr(tail.size() > 512u ? tail.size() - 512u : 0u);
 			set_err(err, msg);
 			return -EIO;
 		}
@@ -306,23 +316,24 @@ public:
 		}
 
 		BenchSingleSample s;
-		s.prompt_tokens     = pst.prompt_tokens;
-		s.gen_tokens        = pst.generated_tokens;
-		s.prefill_tok_s     = pst.prefill_tok_s;
-		s.decode_tok_s      = pst.decode_tok_s;
-		s.ttft_ms           = (pst.prefill_tok_s > 0.0 && pst.prompt_tokens > 0u)
-					      ? (static_cast<double>(pst.prompt_tokens) / pst.prefill_tok_s * 1000.0)
-					      : 0.0;
-		s.total_ms          = std::chrono::duration<double, std::milli>(t1 - t0).count();
+		s.prompt_tokens = pst.prompt_tokens;
+		s.gen_tokens = pst.generated_tokens;
+		s.prefill_tok_s = pst.prefill_tok_s;
+		s.decode_tok_s = pst.decode_tok_s;
+		s.ttft_ms = (pst.prefill_tok_s > 0.0 && pst.prompt_tokens > 0u)
+		                    ? (static_cast<double>(pst.prompt_tokens) / pst.prefill_tok_s *
+		                       1000.0)
+		                    : 0.0;
+		s.total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 		s.has_infer_metrics = true;
-		s.infer_mode        = pst.mode;
-		s.handoff_us        = pst.handoff_us;
+		s.infer_mode = pst.mode;
+		s.handoff_us = pst.handoff_us;
 		s.state_transfer_ms = pst.state_transfer_ms;
-		s.spec_accept_rate  = pst.spec_accept_rate;
-		s.zero_copy         = pst.zero_copy;
+		s.spec_accept_rate = pst.spec_accept_rate;
+		s.zero_copy = pst.zero_copy;
 
 		out.requests.push_back(s);
-		out.wall_ms          = s.total_ms;
+		out.wall_ms = s.total_ms;
 		out.agg_decode_tok_s = s.decode_tok_s;
 		return 0;
 	}
@@ -330,12 +341,12 @@ public:
 	void finish_cell() override {}
 
 private:
-	InstallPaths                 paths_;
-	BenchOptions                 opts_;
-	std::string                  resolved_model_path_;
+	InstallPaths paths_;
+	BenchOptions opts_;
+	std::string resolved_model_path_;
 	const volatile sig_atomic_t *cancel_flag_ = nullptr;
-	std::string                  infer_bin_override_;
-	uint32_t                     context_len_ = 2048u;
+	std::string infer_bin_override_;
+	uint32_t context_len_ = 2048u;
 };
 
 volatile sig_atomic_t g_bench_cancel = 0;
@@ -351,11 +362,11 @@ struct BenchSignalGuard {
 	struct sigaction old_hup{};
 	struct sigaction old_quit{};
 	struct sigaction old_pipe{};
-	bool             has_int  = false;
-	bool             has_term = false;
-	bool             has_hup  = false;
-	bool             has_quit = false;
-	bool             has_pipe = false;
+	bool has_int = false;
+	bool has_term = false;
+	bool has_hup = false;
+	bool has_quit = false;
+	bool has_pipe = false;
 
 	BenchSignalGuard()
 	{
@@ -364,9 +375,9 @@ struct BenchSignalGuard {
 		sa.sa_handler = on_bench_signal;
 		sigemptyset(&sa.sa_mask);
 		sa.sa_flags = 0;
-		has_int  = (::sigaction(SIGINT, &sa, &old_int) == 0);
+		has_int = (::sigaction(SIGINT, &sa, &old_int) == 0);
 		has_term = (::sigaction(SIGTERM, &sa, &old_term) == 0);
-		has_hup  = (::sigaction(SIGHUP, &sa, &old_hup) == 0);
+		has_hup = (::sigaction(SIGHUP, &sa, &old_hup) == 0);
 		has_quit = (::sigaction(SIGQUIT, &sa, &old_quit) == 0);
 		struct sigaction ign{};
 		ign.sa_handler = SIG_IGN;
@@ -395,8 +406,9 @@ BenchHostInfo probe_host_info()
 	BenchHostInfo info;
 #ifdef __APPLE__
 	char cpu_buf[256] = {};
-	size_t cpu_len    = sizeof(cpu_buf) - 1u;
-	if (::sysctlbyname("machdep.cpu.brand_string", cpu_buf, &cpu_len, nullptr, 0) == 0 && cpu_len > 0u) {
+	size_t cpu_len = sizeof(cpu_buf) - 1u;
+	if (::sysctlbyname("machdep.cpu.brand_string", cpu_buf, &cpu_len, nullptr, 0) == 0 &&
+	    cpu_len > 0u) {
 		cpu_buf[std::min(cpu_len, sizeof(cpu_buf) - 1u)] = '\0';
 		info.cpu = trim_ws(cpu_buf);
 	}
@@ -470,12 +482,13 @@ void print_bench_usage()
 } /* namespace */
 
 std::unique_ptr<BenchDriver> create_infer_bench_driver(const InstallPaths &paths,
-						       const BenchOptions &opts,
-						       const std::string &resolved_model_path,
-						       const volatile sig_atomic_t *cancel_flag,
-						       const std::string &infer_bin_override)
+                                                       const BenchOptions &opts,
+                                                       const std::string &resolved_model_path,
+                                                       const volatile sig_atomic_t *cancel_flag,
+                                                       const std::string &infer_bin_override)
 {
-	return std::make_unique<InferBenchDriver>(paths, opts, resolved_model_path, cancel_flag, infer_bin_override);
+	return std::make_unique<InferBenchDriver>(paths, opts, resolved_model_path, cancel_flag,
+	                                          infer_bin_override);
 }
 
 int cmd_bench(const InstallPaths &paths, const std::vector<std::string> &args)
@@ -483,7 +496,8 @@ int cmd_bench(const InstallPaths &paths, const std::vector<std::string> &args)
 	BenchOptions opts;
 	std::string perr;
 	if (parse_bench_args(args, opts, perr) != 0) {
-		std::fprintf(stderr, "cinder bench: %s\nRun 'cinder bench --help' for usage.\n", perr.c_str());
+		std::fprintf(stderr, "cinder bench: %s\nRun 'cinder bench --help' for usage.\n",
+		             perr.c_str());
 		return 2;
 	}
 	if (opts.help) {
@@ -497,7 +511,7 @@ int cmd_bench(const InstallPaths &paths, const std::vector<std::string> &args)
 		std::ifstream bfs(opts.baseline_path);
 		if (!bfs.is_open()) {
 			std::fprintf(stderr, "cinder bench: cannot read baseline file '%s'\n",
-				     opts.baseline_path.c_str());
+			             opts.baseline_path.c_str());
 			return 2;
 		}
 		std::ostringstream bss;
@@ -510,7 +524,7 @@ int cmd_bench(const InstallPaths &paths, const std::vector<std::string> &args)
 	}
 
 	BenchReport report;
-	report.timestamp_utc  = format_utc_now();
+	report.timestamp_utc = format_utc_now();
 	report.cinder_version = read_cinder_version(paths);
 	const bool local_target = opts.url.empty() || is_local_http_url(opts.url);
 	if (local_target)
@@ -522,13 +536,15 @@ int cmd_bench(const InstallPaths &paths, const std::vector<std::string> &args)
 	if (opts.url.empty()) {
 		bool pull_attempted = false;
 		std::string rerr;
-		resolved_model_path = resolve_or_pull_model_arg(
-			paths, opts.model, default_models_dir(), !opts.no_pull, &pull_attempted, &rerr);
+		resolved_model_path =
+			resolve_or_pull_model_arg(paths, opts.model, default_models_dir(),
+		                                  !opts.no_pull, &pull_attempted, &rerr);
 		if (resolved_model_path.empty()) {
 			if (pull_attempted && !rerr.empty()) {
 				std::fprintf(stderr, "cinder bench: %s\n", rerr.c_str());
 			} else {
-				std::fprintf(stderr, "cinder bench: model not found: %s\n", opts.model.c_str());
+				std::fprintf(stderr, "cinder bench: model not found: %s\n",
+				             opts.model.c_str());
 			}
 			return 1;
 		}
@@ -538,7 +554,8 @@ int cmd_bench(const InstallPaths &paths, const std::vector<std::string> &args)
 		std::unique_ptr<cinder::ModelStore> store;
 		std::string serr;
 		if (cinder::open_model_store(resolved_model_path, store, &serr,
-					     cinder::ModelStoreOpenMode::Metadata) == 0 && store) {
+		                             cinder::ModelStoreOpenMode::Metadata) == 0 &&
+		    store) {
 			report.model.file_size_bytes = store->file_size();
 			cinder::ModelConfig cfg;
 			if (store->parse_model_config(cfg) == 0 && !cfg.arch_name.empty())
@@ -550,28 +567,34 @@ int cmd_bench(const InstallPaths &paths, const std::vector<std::string> &args)
 	}
 
 	BenchSignalGuard sig_guard;
-	KeepAwakeGuard   keep_awake;
+	KeepAwakeGuard keep_awake;
 	if (opts.keep_awake) {
 		std::string kerr;
 		if (!keep_awake.acquire("cinder bench sweep", &kerr) && !opts.quiet) {
-			std::fprintf(stderr, "[cinder bench] warning: keep-awake unavailable (%s)\n", kerr.c_str());
+			std::fprintf(stderr,
+			             "[cinder bench] warning: keep-awake unavailable (%s)\n",
+			             kerr.c_str());
 		}
 	}
 
 	std::unique_ptr<BenchDriver> driver =
 		(opts.driver == BenchDriverKind::Infer)
-			? create_infer_bench_driver(paths, opts, resolved_model_path, &g_bench_cancel)
-			: create_serve_bench_driver(paths, opts, resolved_model_path, &g_bench_cancel);
+			? create_infer_bench_driver(paths, opts, resolved_model_path,
+	                                            &g_bench_cancel)
+			: create_serve_bench_driver(paths, opts, resolved_model_path,
+	                                            &g_bench_cancel);
 
 	auto progress = [&](std::string_view msg) {
 		const bool is_err = msg.rfind("ERROR ", 0u) == 0u;
 		if (!opts.quiet || is_err)
-			std::fprintf(stderr, "[cinder bench] %.*s\n", static_cast<int>(msg.size()), msg.data());
+			std::fprintf(stderr, "[cinder bench] %.*s\n", static_cast<int>(msg.size()),
+			             msg.data());
 	};
 
 	int rc = 1;
 	try {
-		rc = run_benchmark_suite(opts, *driver, local_tok.get(), &g_bench_cancel, progress, report);
+		rc = run_benchmark_suite(opts, *driver, local_tok.get(), &g_bench_cancel, progress,
+		                         report);
 	} catch (const std::exception &e) {
 		driver->finish_cell();
 		std::fprintf(stderr, "cinder bench: unexpected error: %s\n", e.what());
@@ -582,9 +605,15 @@ int cmd_bench(const InstallPaths &paths, const std::vector<std::string> &args)
 
 	std::string formatted;
 	switch (opts.format) {
-	case BenchOutputFormat::Markdown: formatted = format_bench_markdown(report); break;
-	case BenchOutputFormat::Json:     formatted = format_bench_json(report); break;
-	case BenchOutputFormat::Csv:      formatted = format_bench_csv(report); break;
+	case BenchOutputFormat::Markdown:
+		formatted = format_bench_markdown(report);
+		break;
+	case BenchOutputFormat::Json:
+		formatted = format_bench_json(report);
+		break;
+	case BenchOutputFormat::Csv:
+		formatted = format_bench_csv(report);
+		break;
 	}
 
 	if (!report.results.empty()) {
@@ -597,7 +626,7 @@ int cmd_bench(const InstallPaths &paths, const std::vector<std::string> &args)
 		std::ofstream ofs(opts.output_path, std::ios::out | std::ios::trunc);
 		if (!ofs.is_open() || !(ofs << formatted) || !ofs.flush()) {
 			std::fprintf(stderr, "cinder bench: failed to write report to '%s'\n",
-				     opts.output_path.c_str());
+			             opts.output_path.c_str());
 			return 1;
 		}
 	}

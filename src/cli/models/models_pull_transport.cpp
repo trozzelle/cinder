@@ -33,8 +33,10 @@
 #include <utility>
 #include <vector>
 
-namespace cinder::cli {
-namespace {
+namespace cinder::cli
+{
+namespace
+{
 
 using models_detail::derive_gguf_tag;
 using models_detail::format_human_bytes;
@@ -58,16 +60,14 @@ std::string utc_iso8601_now()
 }
 
 struct SubprocessMonitor {
-	std::function<bool()>         should_cancel;
-	std::string                   watch_file_path;
+	std::function<bool()> should_cancel;
+	std::string watch_file_path;
 	std::function<bool(uint64_t)> on_file_bytes; /* return false to cancel */
 };
 
-int run_subprocess_capture(const std::vector<std::string> &argv,
-			   std::string *out_stdout,
-			   std::string *out_stderr,
-			   bool inherit_stderr = false,
-			   const SubprocessMonitor *monitor = nullptr)
+int run_subprocess_capture(const std::vector<std::string> &argv, std::string *out_stdout,
+                           std::string *out_stderr, bool inherit_stderr = false,
+                           const SubprocessMonitor *monitor = nullptr)
 {
 	if (argv.empty())
 		return -EINVAL;
@@ -79,15 +79,24 @@ int run_subprocess_capture(const std::vector<std::string> &argv,
 		return -errno;
 	if (out_stderr && !inherit_stderr && ::pipe(err_pipe) != 0) {
 		int e = errno;
-		if (out_pipe[0] >= 0) { ::close(out_pipe[0]); ::close(out_pipe[1]); }
+		if (out_pipe[0] >= 0) {
+			::close(out_pipe[0]);
+			::close(out_pipe[1]);
+		}
 		return -e;
 	}
 
 	pid_t pid = ::fork();
 	if (pid < 0) {
 		int e = errno;
-		if (out_pipe[0] >= 0) { ::close(out_pipe[0]); ::close(out_pipe[1]); }
-		if (err_pipe[0] >= 0) { ::close(err_pipe[0]); ::close(err_pipe[1]); }
+		if (out_pipe[0] >= 0) {
+			::close(out_pipe[0]);
+			::close(out_pipe[1]);
+		}
+		if (err_pipe[0] >= 0) {
+			::close(err_pipe[0]);
+			::close(err_pipe[1]);
+		}
 		return -e;
 	}
 	if (pid == 0) {
@@ -120,18 +129,21 @@ int run_subprocess_capture(const std::vector<std::string> &argv,
 		_exit(127);
 	}
 
-	if (out_pipe[1] >= 0) ::close(out_pipe[1]);
-	if (err_pipe[1] >= 0) ::close(err_pipe[1]);
+	if (out_pipe[1] >= 0)
+		::close(out_pipe[1]);
+	if (err_pipe[1] >= 0)
+		::close(err_pipe[1]);
 
 	if (out_stdout)
 		out_stdout->clear();
 	if (out_stderr && !inherit_stderr)
 		out_stderr->clear();
 
-	const bool has_monitor = monitor && (monitor->should_cancel ||
-					     (!monitor->watch_file_path.empty() && monitor->on_file_bytes));
+	const bool has_monitor =
+		monitor && (monitor->should_cancel ||
+	                    (!monitor->watch_file_path.empty() && monitor->on_file_bytes));
 	uint64_t last_watched_bytes = 0u;
-	bool     cancelled          = false;
+	bool cancelled = false;
 
 	auto check_monitor = [&]() -> bool {
 		if (!has_monitor)
@@ -142,7 +154,8 @@ int run_subprocess_capture(const std::vector<std::string> &argv,
 		}
 		if (!monitor->watch_file_path.empty() && monitor->on_file_bytes) {
 			struct stat wst{};
-			if (::stat(monitor->watch_file_path.c_str(), &wst) == 0 && wst.st_size > 0) {
+			if (::stat(monitor->watch_file_path.c_str(), &wst) == 0 &&
+			    wst.st_size > 0) {
 				const uint64_t sz = static_cast<uint64_t>(wst.st_size);
 				if (sz > last_watched_bytes) {
 					last_watched_bytes = sz;
@@ -192,16 +205,20 @@ int run_subprocess_capture(const std::vector<std::string> &argv,
 					fd = -1;
 				}
 			};
-			if (out_slot >= 0 && (pfds[out_slot].revents & (POLLIN | POLLHUP | POLLERR)))
+			if (out_slot >= 0 &&
+			    (pfds[out_slot].revents & (POLLIN | POLLHUP | POLLERR)))
 				read_fd(fd_out, *out_stdout);
-			if (err_slot >= 0 && (pfds[err_slot].revents & (POLLIN | POLLHUP | POLLERR)))
+			if (err_slot >= 0 &&
+			    (pfds[err_slot].revents & (POLLIN | POLLHUP | POLLERR)))
 				read_fd(fd_err, *out_stderr);
 		}
 		if (!check_monitor())
 			break;
 	}
-	if (fd_out >= 0) ::close(fd_out);
-	if (fd_err >= 0) ::close(fd_err);
+	if (fd_out >= 0)
+		::close(fd_out);
+	if (fd_err >= 0)
+		::close(fd_err);
 
 	int status = 0;
 	if (!cancelled && has_monitor) {
@@ -263,7 +280,7 @@ void hdr_cleanup_signal_handler(int sig)
 {
 	if (g_hdr_cleanup_path[0] != '\0')
 		::unlink(g_hdr_cleanup_path);
-	struct sigaction dfl {};
+	struct sigaction dfl{};
 	dfl.sa_handler = SIG_DFL;
 	sigemptyset(&dfl.sa_mask);
 	::sigaction(sig, &dfl, nullptr);
@@ -273,7 +290,7 @@ void hdr_cleanup_signal_handler(int sig)
 /* RAII temporary 0600 header file for curl (-H @<path>) so HF tokens never appear in argv. */
 struct TempHeaderFile {
 	std::string path;
-	bool        handlers_installed = false;
+	bool handlers_installed = false;
 
 	~TempHeaderFile()
 	{
@@ -284,7 +301,7 @@ struct TempHeaderFile {
 
 	void install_handlers()
 	{
-		struct sigaction act {};
+		struct sigaction act{};
 		act.sa_handler = hdr_cleanup_signal_handler;
 		sigemptyset(&act.sa_mask);
 		::sigaction(SIGINT, &act, &g_hdr_old_int);
@@ -326,7 +343,8 @@ struct TempHeaderFile {
 		buf.push_back('\0');
 		int fd = ::mkstemp(buf.data());
 		if (fd < 0) {
-			err = std::string("failed to create temp header file: ") + std::strerror(errno);
+			err = std::string("failed to create temp header file: ") +
+			      std::strerror(errno);
 			return -errno;
 		}
 		path = buf.data();
@@ -355,7 +373,8 @@ struct TempHeaderFile {
 				::unlink(path.c_str());
 				path.clear();
 				release_handlers();
-				err = std::string("failed writing temp header file: ") + std::strerror(e);
+				err = std::string("failed writing temp header file: ") +
+				      std::strerror(e);
 				return -e;
 			}
 			off += static_cast<size_t>(n);
@@ -398,14 +417,15 @@ std::string resolve_hf_token(const std::string &cli_token)
 	return {};
 }
 
-namespace {
+namespace
+{
 
 int compute_file_sha256(const std::string &path, std::string &out_hex, std::string &err)
 {
 	std::string stdout_s;
 	std::string stderr_s;
-	int rc = run_subprocess_capture({"/usr/bin/shasum", "-a", "256", "--", path},
-					&stdout_s, &stderr_s, false);
+	int rc = run_subprocess_capture({"/usr/bin/shasum", "-a", "256", "--", path}, &stdout_s,
+	                                &stderr_s, false);
 	if (rc != 0) {
 		err = "shasum failed: " + trim_ws(stderr_s);
 		return -EIO;
@@ -419,26 +439,25 @@ int compute_file_sha256(const std::string &path, std::string &out_hex, std::stri
 	return 0;
 }
 
-int write_model_manifest(const std::string &model_dir,
-			 const CachedModel &meta,
-			 const std::string &rel_entry,
-			 const std::vector<std::string> &files,
-			 std::string &err)
+int write_model_manifest(const std::string &model_dir, const CachedModel &meta,
+                         const std::string &rel_entry, const std::vector<std::string> &files,
+                         std::string &err)
 {
 	JsonValue root = JsonValue::make_object();
-	root["id"]          = meta.id;
-	root["format"]      = meta.format;
-	root["entry"]       = rel_entry;
-	root["revision"]    = meta.revision;
+	root["id"] = meta.id;
+	root["format"] = meta.format;
+	root["entry"] = rel_entry;
+	root["revision"] = meta.revision;
 	root["total_bytes"] = static_cast<int64_t>(meta.total_bytes);
-	root["pulled_at"]   = meta.pulled_at;
+	root["pulled_at"] = meta.pulled_at;
 	JsonValue farr = JsonValue::make_array();
 	for (const auto &f : files)
 		farr.push_back(f);
 	root["files"] = std::move(farr);
 
 	const std::string final_path = model_dir + "/cinder-model.json";
-	const std::string tmp_path   = final_path + ".tmp." + std::to_string(static_cast<unsigned long>(::getpid()));
+	const std::string tmp_path =
+		final_path + ".tmp." + std::to_string(static_cast<unsigned long>(::getpid()));
 	{
 		std::ofstream ofs(tmp_path, std::ios::out | std::ios::trunc);
 		if (!ofs.is_open()) {
@@ -462,17 +481,15 @@ int write_model_manifest(const std::string &model_dir,
 
 } /* namespace */
 
-namespace models_detail {
+namespace models_detail
+{
 
 /* Shared pull pipeline. cli_log mirrors the `cinder pull` stderr progress lines; otherwise curl
  * stderr is captured so library callers stay silent. Failure text is stored in *err without any
  * "cinder pull:" prefix. */
-int pull_hf_model_impl(const PullModelOptions &opts,
-		       const PullProgressCallback &on_progress,
-		       CachedModel *out_model,
-		       std::vector<std::string> *out_choices,
-		       std::string *err_out,
-		       bool cli_log)
+int pull_hf_model_impl(const PullModelOptions &opts, const PullProgressCallback &on_progress,
+                       CachedModel *out_model, std::vector<std::string> *out_choices,
+                       std::string *err_out, bool cli_log)
 {
 	std::string err;
 	auto fail = [&](int code, const std::string &msg) {
@@ -480,14 +497,14 @@ int pull_hf_model_impl(const PullModelOptions &opts,
 			*err_out = msg;
 		return code;
 	};
-	auto emit = [&](const std::string &status, const std::string &digest,
-			uint64_t total, uint64_t completed) -> bool {
+	auto emit = [&](const std::string &status, const std::string &digest, uint64_t total,
+	                uint64_t completed) -> bool {
 		if (!on_progress)
 			return true;
 		PullProgressEvent ev;
-		ev.status    = status;
-		ev.digest    = digest;
-		ev.total     = total;
+		ev.status = status;
+		ev.digest = digest;
+		ev.total = total;
 		ev.completed = completed;
 		return on_progress(ev);
 	};
@@ -497,7 +514,7 @@ int pull_hf_model_impl(const PullModelOptions &opts,
 	if (!validate_repo_and_rev(opts.repo_spec, repo, rev, err))
 		return fail(-EINVAL, err);
 	const std::string &file_pattern = opts.file_pattern;
-	const std::string &models_dir   = opts.models_dir;
+	const std::string &models_dir = opts.models_dir;
 
 	TempHeaderFile auth_hdr;
 	const std::string token = resolve_hf_token(opts.token);
@@ -512,8 +529,8 @@ int pull_hf_model_impl(const PullModelOptions &opts,
 		return -ECANCELED;
 
 	/* 1. Fetch repository tree JSON from Hugging Face API. */
-	const std::string tree_url =
-		hf_endpoint() + "/api/models/" + repo + "/tree/" + url_encode_path(rev) + "?recursive=1";
+	const std::string tree_url = hf_endpoint() + "/api/models/" + repo + "/tree/" +
+	                             url_encode_path(rev) + "?recursive=1";
 
 	std::vector<std::string> tree_argv = {"/usr/bin/curl", "-fsSL", "--retry", "3"};
 	if (!auth_hdr.path.empty()) {
@@ -527,12 +544,13 @@ int pull_hf_model_impl(const PullModelOptions &opts,
 	SubprocessMonitor tree_mon;
 	tree_mon.should_cancel = opts.should_cancel;
 	int rc = run_subprocess_capture(tree_argv, &tree_json, &curl_err, false,
-					opts.should_cancel ? &tree_mon : nullptr);
+	                                opts.should_cancel ? &tree_mon : nullptr);
 	if (rc == -ECANCELED)
 		return -ECANCELED;
 	if (rc != 0) {
 		return fail(-EIO, "failed to query Hugging Face API for " + repo + "@" + rev +
-				   " (exit " + std::to_string(rc) + "): " + trim_ws(curl_err));
+		                          " (exit " + std::to_string(rc) +
+		                          "): " + trim_ws(curl_err));
 	}
 
 	std::vector<HfTreeEntry> entries;
@@ -543,7 +561,8 @@ int pull_hf_model_impl(const PullModelOptions &opts,
 	std::string format;
 	std::vector<HfTreeEntry> selected;
 	std::vector<std::string> choices;
-	const int sel_rc = select_hf_download_files(entries, file_pattern, format, selected, choices, &err);
+	const int sel_rc =
+		select_hf_download_files(entries, file_pattern, format, selected, choices, &err);
 	if (sel_rc == -EAGAIN) {
 		if (out_choices)
 			*out_choices = std::move(choices);
@@ -557,7 +576,7 @@ int pull_hf_model_impl(const PullModelOptions &opts,
 	if (format == "gguf" && !file_pattern.empty())
 		model_id = repo + ":" + derive_gguf_tag(file_pattern, selected.front());
 
-	const std::string dir_name  = sanitize_dir_name(model_id);
+	const std::string dir_name = sanitize_dir_name(model_id);
 	const std::string model_dir = models_dir + "/" + dir_name;
 	if (int mkrc = mkdir_p(model_dir); mkrc != 0) {
 		return fail(-EIO, "failed to create " + model_dir + ": " + std::strerror(-mkrc));
@@ -569,22 +588,20 @@ int pull_hf_model_impl(const PullModelOptions &opts,
 	downloaded_files.reserve(selected.size());
 
 	if (cli_log)
-		std::fprintf(stderr, "Pulling %s (%s, %zu file%s) into %s\n",
-			     model_id.c_str(),
-			     format.c_str(),
-			     selected.size(),
-			     selected.size() == 1u ? "" : "s",
-			     model_dir.c_str());
+		std::fprintf(stderr, "Pulling %s (%s, %zu file%s) into %s\n", model_id.c_str(),
+		             format.c_str(), selected.size(), selected.size() == 1u ? "" : "s",
+		             model_dir.c_str());
 
 	for (size_t idx = 0u; idx < selected.size(); ++idx) {
 		const auto &f = selected[idx];
 		if (!is_safe_relative_path(f.path)) {
 			return fail(-EIO, "rejecting unsafe file path '" + f.path + "'");
 		}
-		const std::string dst_path  = model_dir + "/" + f.path;
+		const std::string dst_path = model_dir + "/" + f.path;
 		const std::string part_path = dst_path + ".part";
 		if (int mkrc = mkdir_p(parent_dir(dst_path)); mkrc != 0) {
-			return fail(-EIO, "failed creating directory for " + dst_path + ": " + std::strerror(-mkrc));
+			return fail(-EIO, "failed creating directory for " + dst_path + ": " +
+			                          std::strerror(-mkrc));
 		}
 
 		/* Skip already-verified cached file. */
@@ -605,33 +622,29 @@ int pull_hf_model_impl(const PullModelOptions &opts,
 			}
 		}
 
-		const std::string digest = f.lfs_oid.empty() ? std::string() : "sha256:" + f.lfs_oid;
+		const std::string digest =
+			f.lfs_oid.empty() ? std::string() : "sha256:" + f.lfs_oid;
 		if (!emit("downloading " + f.path, digest, f.size, already_valid ? f.size : 0u))
 			return -ECANCELED;
 
 		if (already_valid) {
 			if (cli_log)
-				std::fprintf(stderr, "  [%zu/%zu] %s (cached)\n",
-					     idx + 1u, selected.size(), f.path.c_str());
+				std::fprintf(stderr, "  [%zu/%zu] %s (cached)\n", idx + 1u,
+				             selected.size(), f.path.c_str());
 		} else {
 			if (cli_log)
-				std::fprintf(stderr, "  [%zu/%zu] %s (%s)\n",
-					     idx + 1u, selected.size(), f.path.c_str(),
-					     format_human_bytes(f.size).c_str());
+				std::fprintf(stderr, "  [%zu/%zu] %s (%s)\n", idx + 1u,
+				             selected.size(), f.path.c_str(),
+				             format_human_bytes(f.size).c_str());
 
-			const std::string file_url =
-				hf_endpoint() + "/" + repo + "/resolve/" +
-				url_encode_path(rev) + "/" + url_encode_path(f.path);
+			const std::string file_url = hf_endpoint() + "/" + repo + "/resolve/" +
+			                             url_encode_path(rev) + "/" +
+			                             url_encode_path(f.path);
 
 			std::string dl_err;
 			auto run_curl_download = [&](bool resume) -> int {
-				dl_err.clear();
-				std::vector<std::string> dl_argv = {"/usr/bin/curl", "-fL", "--retry", "3"};
-				if (cli_log) {
-					dl_argv.push_back("--progress-bar");
-				} else {
-					dl_argv.push_back("-sS");
-				}
+				std::vector<std::string> dl_argv = {"/usr/bin/curl", "-fsSL",
+				                                    "--retry", "3"};
 				if (resume) {
 					dl_argv.push_back("-C");
 					dl_argv.push_back("-");
@@ -647,20 +660,24 @@ int pull_hf_model_impl(const PullModelOptions &opts,
 				dl_mon.should_cancel = opts.should_cancel;
 				if (on_progress) {
 					dl_mon.watch_file_path = part_path;
-					dl_mon.on_file_bytes   = [&](uint64_t bytes) -> bool {
+					dl_mon.on_file_bytes = [&](uint64_t bytes) -> bool {
 						const uint64_t clamped =
-							(f.size > 0u && bytes > f.size) ? f.size : bytes;
-						return emit("downloading " + f.path, digest, f.size, clamped);
+							(f.size > 0u && bytes > f.size) ? f.size
+											: bytes;
+						return emit("downloading " + f.path, digest, f.size,
+						            clamped);
 					};
 				}
 				const SubprocessMonitor *mon_ptr =
 					(opts.should_cancel || on_progress) ? &dl_mon : nullptr;
-				return run_subprocess_capture(dl_argv, nullptr, cli_log ? nullptr : &dl_err, cli_log,
-							      mon_ptr);
+				return run_subprocess_capture(dl_argv, nullptr,
+				                              cli_log ? nullptr : &dl_err, cli_log,
+				                              mon_ptr);
 			};
 
 			struct stat pst{};
-			const bool had_part = (::stat(part_path.c_str(), &pst) == 0 && pst.st_size > 0);
+			const bool had_part =
+				(::stat(part_path.c_str(), &pst) == 0 && pst.st_size > 0);
 			int dl_rc = run_curl_download(had_part);
 			if (dl_rc == -ECANCELED)
 				return -ECANCELED;
@@ -673,7 +690,7 @@ int pull_hf_model_impl(const PullModelOptions &opts,
 			}
 			if (dl_rc != 0) {
 				std::string msg = "curl failed for " + f.path + " (exit " +
-						  std::to_string(dl_rc) + ")";
+				                  std::to_string(dl_rc) + ")";
 				const std::string detail = trim_ws(dl_err);
 				if (!detail.empty())
 					msg += ": " + detail;
@@ -689,13 +706,14 @@ int pull_hf_model_impl(const PullModelOptions &opts,
 				if (actual_hex != f.lfs_oid) {
 					::unlink(part_path.c_str());
 					return fail(-EIO, "SHA-256 mismatch for " + f.path +
-							   "\n  expected: " + f.lfs_oid +
-							   "\n  actual:   " + actual_hex);
+					                          "\n  expected: " + f.lfs_oid +
+					                          "\n  actual:   " + actual_hex);
 				}
 			}
 
 			if (::rename(part_path.c_str(), dst_path.c_str()) != 0)
-				return fail(-EIO, "failed to commit " + dst_path + ": " + std::strerror(errno));
+				return fail(-EIO, "failed to commit " + dst_path + ": " +
+				                          std::strerror(errno));
 			if (!emit("downloading " + f.path, digest, f.size, f.size))
 				return -ECANCELED;
 		}
@@ -711,13 +729,13 @@ int pull_hf_model_impl(const PullModelOptions &opts,
 	/* 5. Write cinder-model.json last so partial downloads are never listed. */
 	const std::string rel_entry = (format == "gguf") ? selected.front().path : ".";
 	CachedModel meta;
-	meta.id          = model_id;
-	meta.dir_name    = dir_name;
-	meta.format      = format;
-	meta.entry_path  = (rel_entry == ".") ? model_dir : (model_dir + "/" + rel_entry);
-	meta.revision    = rev;
+	meta.id = model_id;
+	meta.dir_name = dir_name;
+	meta.format = format;
+	meta.entry_path = (rel_entry == ".") ? model_dir : (model_dir + "/" + rel_entry);
+	meta.revision = rev;
 	meta.total_bytes = total_bytes;
-	meta.pulled_at   = utc_iso8601_now();
+	meta.pulled_at = utc_iso8601_now();
 
 	if (!emit("writing manifest", "", 0u, 0u))
 		return -ECANCELED;
@@ -733,13 +751,11 @@ int pull_hf_model_impl(const PullModelOptions &opts,
 
 } /* namespace models_detail */
 
-int pull_hf_model(const PullModelOptions &opts,
-		  const PullProgressCallback &on_progress,
-		  CachedModel *out_model,
-		  std::vector<std::string> *out_choices,
-		  std::string *err)
+int pull_hf_model(const PullModelOptions &opts, const PullProgressCallback &on_progress,
+                  CachedModel *out_model, std::vector<std::string> *out_choices, std::string *err)
 {
-	return models_detail::pull_hf_model_impl(opts, on_progress, out_model, out_choices, err, false);
+	return models_detail::pull_hf_model_impl(opts, on_progress, out_model, out_choices, err,
+	                                         false);
 }
 
 } /* namespace cinder::cli */

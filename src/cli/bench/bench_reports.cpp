@@ -9,6 +9,7 @@
 #include "base/json.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -19,8 +20,10 @@
 #include <utility>
 #include <vector>
 
-namespace cinder::cli {
-namespace {
+namespace cinder::cli
+{
+namespace
+{
 
 using bench_detail::driver_kind_name;
 using bench_detail::fmt_fixed;
@@ -40,9 +43,10 @@ std::string fmt_tokens_cell(uint32_t target, double actual_mean)
 	if (actual_mean <= 0.0)
 		return std::to_string(target);
 	const double rel = std::fabs(actual_mean - static_cast<double>(target)) /
-			   static_cast<double>(std::max<uint32_t>(target, 1u));
+	                   static_cast<double>(std::max<uint32_t>(target, 1u));
 	if (rel > 0.05)
-		return std::to_string(target) + " (" + std::to_string(static_cast<uint64_t>(std::llround(actual_mean))) + ")";
+		return std::to_string(target) + " (" +
+		       std::to_string(static_cast<uint64_t>(std::llround(actual_mean))) + ")";
 	return std::to_string(target);
 }
 
@@ -83,26 +87,26 @@ std::string csv_escape(std::string_view s)
 JsonValue stats_to_json(const ScalarStats &s)
 {
 	JsonValue obj = JsonValue::make_object();
-	obj["mean"]   = s.mean;
+	obj["mean"] = s.mean;
 	obj["stddev"] = s.stddev;
-	obj["p50"]    = s.p50;
-	obj["p95"]    = s.p95;
-	obj["min"]    = s.min;
-	obj["max"]    = s.max;
+	obj["p50"] = s.p50;
+	obj["p95"] = s.p95;
+	obj["min"] = s.min;
+	obj["max"] = s.max;
 	return obj;
 }
 
 } /* namespace */
 
-int load_bench_baseline_json(std::string_view json_text,
-			     std::vector<BaselineEntry> &out,
-			     std::string *err)
+int load_bench_baseline_json(std::string_view json_text, std::vector<BaselineEntry> &out,
+                             std::string *err)
 {
 	out.clear();
 	JsonValue root;
 	std::string perr;
 	if (json_parse(std::string(json_text), root, &perr) != 0 || !root.is_object()) {
-		set_err(err, "baseline is not valid JSON" + (perr.empty() ? std::string() : (": " + perr)));
+		set_err(err, "baseline is not valid JSON" +
+		                     (perr.empty() ? std::string() : (": " + perr)));
 		return -EINVAL;
 	}
 	const JsonValue *schema = root.find("schema");
@@ -119,23 +123,24 @@ int load_bench_baseline_json(std::string_view json_text,
 	for (const auto &item : results->as_array()) {
 		if (!item.is_object())
 			continue;
-		if (const JsonValue *st = item.find("status"); st && st->is_string() && st->as_string() != "ok")
+		if (const JsonValue *st = item.find("status");
+		    st && st->is_string() && st->as_string() != "ok")
 			continue;
 		const JsonValue *mode = item.find("mode");
-		const JsonValue *kv   = item.find("kv_type");
-		const JsonValue *tp   = item.find("target_prompt_tokens");
-		const JsonValue *tg   = item.find("target_gen_tokens");
+		const JsonValue *kv = item.find("kv_type");
+		const JsonValue *tp = item.find("target_prompt_tokens");
+		const JsonValue *tg = item.find("target_gen_tokens");
 		const JsonValue *conc = item.find("concurrency");
-		if (!mode || !mode->is_string() || !kv || !kv->is_string() ||
-		    !tp || !tp->is_number() || !tg || !tg->is_number() || !conc || !conc->is_number()) {
+		if (!mode || !mode->is_string() || !kv || !kv->is_string() || !tp ||
+		    !tp->is_number() || !tg || !tg->is_number() || !conc || !conc->is_number()) {
 			continue;
 		}
 		BaselineEntry e;
-		e.key.mode                 = mode->as_string();
-		e.key.kv_type              = kv->as_string();
+		e.key.mode = mode->as_string();
+		e.key.kv_type = kv->as_string();
 		e.key.target_prompt_tokens = static_cast<uint32_t>(tp->as_int(0));
-		e.key.target_gen_tokens    = static_cast<uint32_t>(tg->as_int(0));
-		e.key.concurrency          = static_cast<uint32_t>(conc->as_int(1));
+		e.key.target_gen_tokens = static_cast<uint32_t>(tg->as_int(0));
+		e.key.concurrency = static_cast<uint32_t>(conc->as_int(1));
 		if (const JsonValue *wp = item.find("warm_prefix"); wp && wp->is_bool())
 			e.key.warm_prefix = wp->as_bool(false);
 
@@ -161,25 +166,27 @@ void apply_bench_baseline(BenchReport &report, const std::vector<BaselineEntry> 
 		if (r.status != "ok")
 			continue;
 		const BaselineKey k{
-			r.mode, r.kv_type, r.target_prompt_tokens,
-			r.target_gen_tokens, r.concurrency, r.warm_prefix};
+			r.mode,        r.kv_type,    r.target_prompt_tokens, r.target_gen_tokens,
+			r.concurrency, r.warm_prefix};
 		for (const auto &b : baseline) {
 			if (b.key == k) {
 				r.baseline.matched = true;
 				if (b.prefill_tok_s_mean > 0.0 && r.prefill_tok_s.mean > 0.0) {
 					r.baseline.has_prefill = true;
 					r.baseline.prefill_pct =
-						(r.prefill_tok_s.mean - b.prefill_tok_s_mean) / b.prefill_tok_s_mean * 100.0;
+						(r.prefill_tok_s.mean - b.prefill_tok_s_mean) /
+						b.prefill_tok_s_mean * 100.0;
 				}
 				if (b.decode_tok_s_mean > 0.0 && r.decode_tok_s.mean > 0.0) {
 					r.baseline.has_decode = true;
 					r.baseline.decode_pct =
-						(r.decode_tok_s.mean - b.decode_tok_s_mean) / b.decode_tok_s_mean * 100.0;
+						(r.decode_tok_s.mean - b.decode_tok_s_mean) /
+						b.decode_tok_s_mean * 100.0;
 				}
 				if (b.ttft_ms_mean > 0.0 && r.ttft_ms.mean > 0.0) {
 					r.baseline.has_ttft = true;
-					r.baseline.ttft_pct =
-						(r.ttft_ms.mean - b.ttft_ms_mean) / b.ttft_ms_mean * 100.0;
+					r.baseline.ttft_pct = (r.ttft_ms.mean - b.ttft_ms_mean) /
+					                      b.ttft_ms_mean * 100.0;
 				}
 				break;
 			}
@@ -189,33 +196,33 @@ void apply_bench_baseline(BenchReport &report, const std::vector<BaselineEntry> 
 
 std::string format_bench_json(const BenchReport &report)
 {
-	JsonValue root         = JsonValue::make_object();
-	root["schema"]         = report.schema;
-	root["timestamp_utc"]  = report.timestamp_utc;
+	JsonValue root = JsonValue::make_object();
+	root["schema"] = report.schema;
+	root["timestamp_utc"] = report.timestamp_utc;
 	root["cinder_version"] = report.cinder_version;
-	root["driver"]         = driver_kind_name(report.driver);
-	root["warm_prefix"]    = report.warm_prefix;
-	root["warmup"]         = static_cast<int64_t>(report.warmup);
-	root["repeats"]        = static_cast<int64_t>(report.repeats);
+	root["driver"] = driver_kind_name(report.driver);
+	root["warm_prefix"] = report.warm_prefix;
+	root["warmup"] = static_cast<int64_t>(report.warmup);
+	root["repeats"] = static_cast<int64_t>(report.repeats);
 
-	JsonValue host   = JsonValue::make_object();
-	host["cpu"]      = report.host.cpu;
+	JsonValue host = JsonValue::make_object();
+	host["cpu"] = report.host.cpu;
 	host["ram_bytes"] = static_cast<int64_t>(report.host.ram_bytes);
-	root["host"]     = std::move(host);
+	root["host"] = std::move(host);
 
-	JsonValue model          = JsonValue::make_object();
-	model["id"]              = report.model.id;
-	model["path"]            = report.model.path;
-	model["arch"]            = report.model.arch;
+	JsonValue model = JsonValue::make_object();
+	model["id"] = report.model.id;
+	model["path"] = report.model.path;
+	model["arch"] = report.model.arch;
 	model["file_size_bytes"] = static_cast<int64_t>(report.model.file_size_bytes);
-	root["model"]            = std::move(model);
+	root["model"] = std::move(model);
 
 	if (report.has_gpu) {
-		JsonValue gpu           = JsonValue::make_object();
-		gpu["product_name"]     = report.gpu.product_name;
-		gpu["gfx_target"]       = report.gpu.gfx_target;
+		JsonValue gpu = JsonValue::make_object();
+		gpu["product_name"] = report.gpu.product_name;
+		gpu["gfx_target"] = report.gpu.gfx_target;
 		if (report.gpu.has_mem) {
-			gpu["vram_used_bytes"]  = static_cast<int64_t>(report.gpu.vram_used_bytes);
+			gpu["vram_used_bytes"] = static_cast<int64_t>(report.gpu.vram_used_bytes);
 			gpu["vram_total_bytes"] = static_cast<int64_t>(report.gpu.vram_total_bytes);
 		}
 		if (report.gpu.has_temp)
@@ -225,36 +232,40 @@ std::string format_bench_json(const BenchReport &report)
 
 	JsonValue arr = JsonValue::make_array();
 	for (const auto &r : report.results) {
-		JsonValue item                    = JsonValue::make_object();
-		item["mode"]                      = r.mode;
-		item["resolved_mode"]             = r.resolved_mode;
+		JsonValue item = JsonValue::make_object();
+		item["mode"] = r.mode;
+		item["resolved_mode"] = r.resolved_mode;
 		if (!r.fit_reason.empty())
 			item["fit_reason"] = r.fit_reason;
-		item["kv_type"]                   = r.kv_type;
-		item["target_prompt_tokens"]      = static_cast<int64_t>(r.target_prompt_tokens);
-		item["target_gen_tokens"]         = static_cast<int64_t>(r.target_gen_tokens);
-		item["concurrency"]               = static_cast<int64_t>(r.concurrency);
-		item["warm_prefix"]               = r.warm_prefix;
+		item["kv_type"] = r.kv_type;
+		item["target_prompt_tokens"] = static_cast<int64_t>(r.target_prompt_tokens);
+		item["target_gen_tokens"] = static_cast<int64_t>(r.target_gen_tokens);
+		item["concurrency"] = static_cast<int64_t>(r.concurrency);
+		item["warm_prefix"] = r.warm_prefix;
 		item["actual_prompt_tokens_mean"] = r.actual_prompt_tokens_mean;
-		item["actual_gen_tokens_mean"]    = r.actual_gen_tokens_mean;
-		item["ttft_ms"]                   = stats_to_json(r.ttft_ms);
-		item["prefill_tok_s"]             = stats_to_json(r.prefill_tok_s);
-		item["decode_tok_s"]              = stats_to_json(r.decode_tok_s);
-		item["agg_decode_tok_s"]          = stats_to_json(r.agg_decode_tok_s);
+		item["actual_gen_tokens_mean"] = r.actual_gen_tokens_mean;
+		item["ttft_ms"] = stats_to_json(r.ttft_ms);
+		item["prefill_tok_s"] = stats_to_json(r.prefill_tok_s);
+		item["decode_tok_s"] = stats_to_json(r.decode_tok_s);
+		item["agg_decode_tok_s"] = stats_to_json(r.agg_decode_tok_s);
 		if (r.has_zero_copy)
 			item["zero_copy"] = r.zero_copy;
 		if (r.has_infer_metrics) {
-			JsonValue im            = JsonValue::make_object();
-			im["handoff_us"]        = stats_to_json(r.handoff_us);
+			JsonValue im = JsonValue::make_object();
+			im["handoff_us"] = stats_to_json(r.handoff_us);
 			im["state_transfer_ms"] = stats_to_json(r.state_transfer_ms);
-			im["spec_accept_rate"]  = stats_to_json(r.spec_accept_rate);
-			item["infer_metrics"]   = std::move(im);
+			im["spec_accept_rate"] = stats_to_json(r.spec_accept_rate);
+			item["infer_metrics"] = std::move(im);
 		}
 		if (r.baseline.matched) {
-			JsonValue bd      = JsonValue::make_object();
-			bd["prefill_pct"] = r.baseline.has_prefill ? JsonValue(r.baseline.prefill_pct) : JsonValue(nullptr);
-			bd["decode_pct"]  = r.baseline.has_decode  ? JsonValue(r.baseline.decode_pct)  : JsonValue(nullptr);
-			bd["ttft_pct"]    = r.baseline.has_ttft    ? JsonValue(r.baseline.ttft_pct)    : JsonValue(nullptr);
+			JsonValue bd = JsonValue::make_object();
+			bd["prefill_pct"] = r.baseline.has_prefill
+			                            ? JsonValue(r.baseline.prefill_pct)
+			                            : JsonValue(nullptr);
+			bd["decode_pct"] = r.baseline.has_decode ? JsonValue(r.baseline.decode_pct)
+			                                         : JsonValue(nullptr);
+			bd["ttft_pct"] = r.baseline.has_ttft ? JsonValue(r.baseline.ttft_pct)
+			                                     : JsonValue(nullptr);
 			item["baseline_delta"] = std::move(bd);
 		}
 		item["status"] = r.status;
@@ -271,7 +282,8 @@ std::string format_bench_markdown(const BenchReport &report)
 	std::ostringstream oss;
 
 	/* Header banner */
-	const std::string model_label = !report.model.id.empty() ? report.model.id : report.model.path;
+	const std::string model_label =
+		!report.model.id.empty() ? report.model.id : report.model.path;
 	oss << "Cinder Bench (" << (report.cinder_version.empty() ? "dev" : report.cinder_version)
 	    << ") | Driver: " << driver_kind_name(report.driver)
 	    << " | Prefill: " << (report.warm_prefix ? "warm-prefix" : "cold")
@@ -281,7 +293,8 @@ std::string format_bench_markdown(const BenchReport &report)
 		if (!report.model.arch.empty())
 			oss << " (" << report.model.arch << ")";
 		if (report.model.file_size_bytes > 0u) {
-			const double gb = static_cast<double>(report.model.file_size_bytes) / (1024.0 * 1024.0 * 1024.0);
+			const double gb = static_cast<double>(report.model.file_size_bytes) /
+			                  (1024.0 * 1024.0 * 1024.0);
 			oss << " [" << fmt_fixed(gb, 2) << " GiB]";
 		}
 		oss << "\n";
@@ -289,7 +302,8 @@ std::string format_bench_markdown(const BenchReport &report)
 	if (!report.host.cpu.empty() || report.host.ram_bytes > 0u) {
 		oss << "Host: " << (report.host.cpu.empty() ? "Apple Silicon" : report.host.cpu);
 		if (report.host.ram_bytes > 0u) {
-			const double ram_gb = static_cast<double>(report.host.ram_bytes) / (1024.0 * 1024.0 * 1024.0);
+			const double ram_gb = static_cast<double>(report.host.ram_bytes) /
+			                      (1024.0 * 1024.0 * 1024.0);
 			oss << " (" << fmt_fixed(ram_gb, 0) << " GiB RAM)";
 		}
 		if (report.has_gpu && !report.gpu.product_name.empty()) {
@@ -297,9 +311,14 @@ std::string format_bench_markdown(const BenchReport &report)
 			if (!report.gpu.gfx_target.empty())
 				oss << " (" << report.gpu.gfx_target << ")";
 			if (report.gpu.has_mem && report.gpu.vram_total_bytes > 0u) {
-				const double used_gb  = static_cast<double>(report.gpu.vram_used_bytes) / (1024.0 * 1024.0 * 1024.0);
-				const double total_gb = static_cast<double>(report.gpu.vram_total_bytes) / (1024.0 * 1024.0 * 1024.0);
-				oss << " " << fmt_fixed(used_gb, 1) << "/" << fmt_fixed(total_gb, 1) << " GiB";
+				const double used_gb =
+					static_cast<double>(report.gpu.vram_used_bytes) /
+					(1024.0 * 1024.0 * 1024.0);
+				const double total_gb =
+					static_cast<double>(report.gpu.vram_total_bytes) /
+					(1024.0 * 1024.0 * 1024.0);
+				oss << " " << fmt_fixed(used_gb, 1) << "/" << fmt_fixed(total_gb, 1)
+				    << " GiB";
 			}
 			if (report.gpu.has_temp)
 				oss << " " << fmt_fixed(report.gpu.gpu_temp_c, 0) << "C";
@@ -309,11 +328,12 @@ std::string format_bench_markdown(const BenchReport &report)
 	oss << "\n";
 
 	const bool show_infer = (report.driver == BenchDriverKind::Infer);
-	const bool show_base  = report.has_baseline;
+	const bool show_base = report.has_baseline;
 
 	std::vector<std::string> headers = {
-		"Mode", "KV", "Prompt", "Gen", "Conc",
-		"TTFT (ms)", "Prefill (tok/s)", "Decode (tok/s)", "Agg (tok/s)"};
+		"Mode",       "KV",        "Prompt",          "Gen",
+		"Conc",       "TTFT (ms)", "Prefill (tok/s)", "Decode (tok/s)",
+		"Agg (tok/s)"};
 	std::vector<bool> right_align = {false, false, true, true, true, true, true, true, true};
 	if (show_infer) {
 		headers.push_back("Handoff (us)");
@@ -363,13 +383,20 @@ std::string format_bench_markdown(const BenchReport &report)
 			row.push_back(fmt_stat_cell(r.decode_tok_s, report.repeats, 1));
 			row.push_back(fmt_stat_cell(r.agg_decode_tok_s, report.repeats, 1));
 			if (show_infer) {
-				row.push_back(r.has_infer_metrics ? fmt_fixed(r.handoff_us.mean, 1) : "-");
-				row.push_back(r.has_infer_metrics ? fmt_fixed(r.state_transfer_ms.mean, 2) : "-");
-				row.push_back(r.has_infer_metrics ? fmt_fixed(r.spec_accept_rate.mean, 3) : "-");
+				row.push_back(r.has_infer_metrics ? fmt_fixed(r.handoff_us.mean, 1)
+				                                  : "-");
+				row.push_back(r.has_infer_metrics
+				                      ? fmt_fixed(r.state_transfer_ms.mean, 2)
+				                      : "-");
+				row.push_back(r.has_infer_metrics
+				                      ? fmt_fixed(r.spec_accept_rate.mean, 3)
+				                      : "-");
 			}
 			if (show_base) {
-				row.push_back(fmt_delta_pct(r.baseline.has_prefill, r.baseline.prefill_pct));
-				row.push_back(fmt_delta_pct(r.baseline.has_decode, r.baseline.decode_pct));
+				row.push_back(fmt_delta_pct(r.baseline.has_prefill,
+				                            r.baseline.prefill_pct));
+				row.push_back(fmt_delta_pct(r.baseline.has_decode,
+				                            r.baseline.decode_pct));
 			}
 		}
 		rows.push_back(std::move(row));
@@ -396,7 +423,7 @@ std::string format_bench_markdown(const BenchReport &report)
 	auto emit_row = [&](const std::vector<std::string> &cells_row) {
 		oss << "|";
 		for (size_t c = 0u; c < cells_row.size(); ++c) {
-			const size_t dw  = display_width(cells_row[c]);
+			const size_t dw = display_width(cells_row[c]);
 			const size_t pad = (widths[c] > dw) ? (widths[c] - dw) : 0u;
 			oss << " ";
 			if (right_align[c])
@@ -436,7 +463,8 @@ std::string format_bench_markdown(const BenchReport &report)
 std::string format_bench_csv(const BenchReport &report)
 {
 	std::ostringstream oss;
-	oss << "mode,resolved_mode,kv_type,target_prompt_tokens,target_gen_tokens,concurrency,warm_prefix,"
+	oss << "mode,resolved_mode,kv_type,target_prompt_tokens,target_gen_tokens,concurrency,warm_"
+	       "prefix,"
 	       "actual_prompt_tokens_mean,actual_gen_tokens_mean,"
 	       "ttft_ms_mean,ttft_ms_stddev,ttft_ms_p50,ttft_ms_p95,"
 	       "prefill_tok_s_mean,prefill_tok_s_stddev,"
@@ -446,19 +474,14 @@ std::string format_bench_csv(const BenchReport &report)
 	       "baseline_prefill_pct,baseline_decode_pct,baseline_ttft_pct,status,error\n";
 
 	for (const auto &r : report.results) {
-		oss << csv_escape(r.mode) << ","
-		    << csv_escape(r.resolved_mode) << ","
-		    << csv_escape(r.kv_type) << ","
-		    << r.target_prompt_tokens << ","
-		    << r.target_gen_tokens << ","
-		    << r.concurrency << ","
+		oss << csv_escape(r.mode) << "," << csv_escape(r.resolved_mode) << ","
+		    << csv_escape(r.kv_type) << "," << r.target_prompt_tokens << ","
+		    << r.target_gen_tokens << "," << r.concurrency << ","
 		    << (r.warm_prefix ? "true" : "false") << ","
 		    << fmt_fixed(r.actual_prompt_tokens_mean, 2) << ","
-		    << fmt_fixed(r.actual_gen_tokens_mean, 2) << ","
-		    << fmt_fixed(r.ttft_ms.mean, 3) << ","
-		    << fmt_fixed(r.ttft_ms.stddev, 3) << ","
-		    << fmt_fixed(r.ttft_ms.p50, 3) << ","
-		    << fmt_fixed(r.ttft_ms.p95, 3) << ","
+		    << fmt_fixed(r.actual_gen_tokens_mean, 2) << "," << fmt_fixed(r.ttft_ms.mean, 3)
+		    << "," << fmt_fixed(r.ttft_ms.stddev, 3) << "," << fmt_fixed(r.ttft_ms.p50, 3)
+		    << "," << fmt_fixed(r.ttft_ms.p95, 3) << ","
 		    << fmt_fixed(r.prefill_tok_s.mean, 3) << ","
 		    << fmt_fixed(r.prefill_tok_s.stddev, 3) << ","
 		    << fmt_fixed(r.decode_tok_s.mean, 3) << ","
@@ -469,10 +492,9 @@ std::string format_bench_csv(const BenchReport &report)
 		    << (r.has_infer_metrics ? fmt_fixed(r.state_transfer_ms.mean, 3) : "") << ","
 		    << (r.has_infer_metrics ? fmt_fixed(r.spec_accept_rate.mean, 4) : "") << ","
 		    << (r.baseline.has_prefill ? fmt_fixed(r.baseline.prefill_pct, 2) : "") << ","
-		    << (r.baseline.has_decode  ? fmt_fixed(r.baseline.decode_pct, 2)  : "") << ","
-		    << (r.baseline.has_ttft    ? fmt_fixed(r.baseline.ttft_pct, 2)    : "") << ","
-		    << csv_escape(r.status) << ","
-		    << csv_escape(r.error) << "\n";
+		    << (r.baseline.has_decode ? fmt_fixed(r.baseline.decode_pct, 2) : "") << ","
+		    << (r.baseline.has_ttft ? fmt_fixed(r.baseline.ttft_pct, 2) : "") << ","
+		    << csv_escape(r.status) << "," << csv_escape(r.error) << "\n";
 	}
 	return oss.str();
 }
