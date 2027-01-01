@@ -260,10 +260,10 @@ void CpuRefBackend::run_moe_router(const CpuLayerWeights &lw, const float *x_nor
 	}
 }
 
-void CpuRefBackend::run_moe_routed_subset(const CpuLayerWeights &lw, const float *x_norm,
-                                          uint32_t n_tokens, const int32_t *exp_ids,
-                                          const float *exp_weights, uint32_t own_start,
-                                          uint32_t own_end, float *out_acc) const
+int CpuRefBackend::run_moe_routed_subset(const CpuLayerWeights &lw, const float *x_norm,
+                                         uint32_t n_tokens, const int32_t *exp_ids,
+                                         const float *exp_weights, uint32_t own_start,
+                                         uint32_t own_end, float *out_acc) const
 {
 	const uint32_t d = cfg_.d_model;
 	const uint32_t d_in = (lw.moe_latent_dim > 0u) ? lw.moe_latent_dim : d;
@@ -287,7 +287,7 @@ void CpuRefBackend::run_moe_routed_subset(const CpuLayerWeights &lw, const float
 	std::vector<float> gate(d_ff_exp);
 	std::vector<float> up(d_ff_exp);
 	std::vector<float> gate_up;
-	if (!lw.moe_non_gated && lw.fused_gate_up_exps && cfg_.moe_gate_up_interleaved)
+	if (!lw.moe_non_gated && lw.fused_gate_up_exps)
 		gate_up.resize(static_cast<size_t>(2u) * d_ff_exp);
 	std::vector<float> down(d_in);
 	const bool use_gptoss_act = (cfg_.ffn_act == FfnActivation::GptOssSwiGlu);
@@ -315,7 +315,11 @@ void CpuRefBackend::run_moe_routed_subset(const CpuLayerWeights &lw, const float
 			const float w = exp_weights[static_cast<size_t>(t) * top_k + k];
 
 			if (lw.moe_non_gated) {
-				TensorView wu = expert_slice_2d(lw.ffn_up_exps, eid);
+				TensorView wu{};
+				const int rc =
+					slice_weight_expert_2d(lw.ffn_up_exps, eid, 0u, 0u, wu);
+				if (rc != 0)
+					return rc;
 				matmul(xt, 1u, wu, nullptr, gate.data());
 				if (cfg_.moe_scale_input) {
 					for (uint32_t i = 0u; i < d_ff_exp; i++)
@@ -337,9 +341,18 @@ void CpuRefBackend::run_moe_routed_subset(const CpuLayerWeights &lw, const float
 					for (uint32_t i = 0u; i < d_ff_exp; i++)
 						gate[i] = gelu_tanh_f32(gate[i]);
 				}
-			} else if (lw.fused_gate_up_exps && cfg_.moe_gate_up_interleaved) {
-				TensorView wgu = expert_slice_2d(lw.ffn_gate_up_exps, eid, 0u,
-				                                 2u * d_ff_exp);
+			} else if (lw.fused_gate_up_exps) {
+				/*
+				 * Compute the full 1-expert [d_in, 2*d_ff_exp] projection and
+				 * index interleaved or contiguous halves from the FP32 output so
+				 * non-row-sliceable formats (EXL3, AWQ-GEMM, GPTQ, unaligned FITQ)
+				 * never attempt a partial row slice inside a 3D expert tensor.
+				 */
+				TensorView wgu{};
+				const int rc = slice_weight_expert_2d(lw.ffn_gate_up_exps, eid, 0u,
+				                                      2u * d_ff_exp, wgu);
+				if (rc != 0)
+					return rc;
 				matmul(xt, 1u, wgu, nullptr, gate_up.data());
 				if (cfg_.moe_scale_input) {
 					for (uint32_t r = 0u; r < 2u * d_ff_exp; r++)
@@ -352,8 +365,12 @@ void CpuRefBackend::run_moe_routed_subset(const CpuLayerWeights &lw, const float
 						gate_up[r] += bgu[r];
 				}
 				for (uint32_t i = 0u; i < d_ff_exp; i++) {
-					const float g = gate_up[2u * i];
-					const float u = gate_up[2u * i + 1u];
+					const float g = cfg_.moe_gate_up_interleaved
+					                        ? gate_up[2u * i]
+					                        : gate_up[i];
+					const float u = cfg_.moe_gate_up_interleaved
+					                        ? gate_up[2u * i + 1u]
+					                        : gate_up[d_ff_exp + i];
 					gate[i] =
 						use_gptoss_act
 							? gpt_oss_swiglu_f32(g, u,
@@ -369,16 +386,13 @@ void CpuRefBackend::run_moe_routed_subset(const CpuLayerWeights &lw, const float
 					                                      : silu_f32(g) * u));
 				}
 			} else {
-				TensorView wg, wu;
-				if (lw.fused_gate_up_exps) {
-					wg = expert_slice_2d(lw.ffn_gate_up_exps, eid, 0u,
-					                     d_ff_exp);
-					wu = expert_slice_2d(lw.ffn_gate_up_exps, eid, d_ff_exp,
-					                     d_ff_exp);
-				} else {
-					wg = expert_slice_2d(lw.ffn_gate_exps, eid);
-					wu = expert_slice_2d(lw.ffn_up_exps, eid);
-				}
+				TensorView wg{}, wu{};
+				int rc = slice_weight_expert_2d(lw.ffn_gate_exps, eid, 0u, 0u, wg);
+				if (rc != 0)
+					return rc;
+				rc = slice_weight_expert_2d(lw.ffn_up_exps, eid, 0u, 0u, wu);
+				if (rc != 0)
+					return rc;
 				matmul(xt, 1u, wg, nullptr, gate.data());
 				matmul(xt, 1u, wu, nullptr, up.data());
 				if (cfg_.moe_scale_input) {
@@ -387,28 +401,17 @@ void CpuRefBackend::run_moe_routed_subset(const CpuLayerWeights &lw, const float
 						up[i] *= w;
 					}
 				}
-				if (lw.fused_gate_up_exps && has_gu_bias) {
-					const float *bgu = lw.ffn_gate_up_exps_bias.data() +
-					                   static_cast<size_t>(eid) * 2u * d_ff_exp;
-					for (uint32_t i = 0u; i < d_ff_exp; i++) {
-						gate[i] += bgu[i];
-						up[i] += bgu[d_ff_exp + i];
-					}
-				} else {
-					if (has_g_bias) {
-						const float *bg =
-							lw.ffn_gate_exps_bias.data() +
-							static_cast<size_t>(eid) * d_ff_exp;
-						for (uint32_t i = 0u; i < d_ff_exp; i++)
-							gate[i] += bg[i];
-					}
-					if (has_u_bias) {
-						const float *bu =
-							lw.ffn_up_exps_bias.data() +
-							static_cast<size_t>(eid) * d_ff_exp;
-						for (uint32_t i = 0u; i < d_ff_exp; i++)
-							up[i] += bu[i];
-					}
+				if (has_g_bias) {
+					const float *bg = lw.ffn_gate_exps_bias.data() +
+					                  static_cast<size_t>(eid) * d_ff_exp;
+					for (uint32_t i = 0u; i < d_ff_exp; i++)
+						gate[i] += bg[i];
+				}
+				if (has_u_bias) {
+					const float *bu = lw.ffn_up_exps_bias.data() +
+					                  static_cast<size_t>(eid) * d_ff_exp;
+					for (uint32_t i = 0u; i < d_ff_exp; i++)
+						up[i] += bu[i];
 				}
 				for (uint32_t i = 0u; i < d_ff_exp; i++) {
 					const float g = gate[i];
@@ -428,7 +431,10 @@ void CpuRefBackend::run_moe_routed_subset(const CpuLayerWeights &lw, const float
 					                                      : silu_f32(g) * u));
 				}
 			}
-			TensorView wd = expert_slice_2d(lw.ffn_down_exps, eid);
+			TensorView wd{};
+			const int drc = slice_weight_expert_2d(lw.ffn_down_exps, eid, 0u, 0u, wd);
+			if (drc != 0)
+				return drc;
 			matmul(gate.data(), 1u, wd, nullptr, down.data());
 			if (has_d_bias) {
 				const float *bd = lw.ffn_down_exps_bias.data() +
@@ -453,6 +459,7 @@ void CpuRefBackend::run_moe_routed_subset(const CpuLayerWeights &lw, const float
 		for (size_t i = 0u; i < total; i++)
 			out_acc[i] += proj_out[i];
 	}
+	return 0;
 }
 
 void CpuRefBackend::accumulate_shared_expert(const CpuLayerWeights &lw, const float *x_norm,
@@ -509,10 +516,10 @@ void CpuRefBackend::accumulate_shared_expert(const CpuLayerWeights &lw, const fl
 	}
 }
 
-void CpuRefBackend::run_moe_ffn(const CpuLayerWeights &lw, const float *x_norm, uint32_t n_tokens,
-                                uint32_t exp_start, uint32_t exp_end, float *out_ffn,
-                                std::vector<int32_t> *exp_ids_out,
-                                std::vector<float> *exp_weights_out) const
+int CpuRefBackend::run_moe_ffn(const CpuLayerWeights &lw, const float *x_norm, uint32_t n_tokens,
+                               uint32_t exp_start, uint32_t exp_end, float *out_ffn,
+                               std::vector<int32_t> *exp_ids_out,
+                               std::vector<float> *exp_weights_out) const
 {
 	const uint32_t d = cfg_.d_model;
 	std::memset(out_ffn, 0, static_cast<size_t>(n_tokens) * d * sizeof(float));
@@ -521,8 +528,10 @@ void CpuRefBackend::run_moe_ffn(const CpuLayerWeights &lw, const float *x_norm, 
 	std::vector<float> exp_weights;
 	run_moe_router(lw, x_norm, n_tokens, exp_ids, exp_weights);
 
-	run_moe_routed_subset(lw, x_norm, n_tokens, exp_ids.data(), exp_weights.data(), exp_start,
-	                      exp_end, out_ffn);
+	const int rc = run_moe_routed_subset(lw, x_norm, n_tokens, exp_ids.data(),
+	                                     exp_weights.data(), exp_start, exp_end, out_ffn);
+	if (rc != 0)
+		return rc;
 
 	if (lw.has_shared_expert)
 		accumulate_shared_expert(lw, x_norm, n_tokens, out_ffn);
@@ -531,6 +540,7 @@ void CpuRefBackend::run_moe_ffn(const CpuLayerWeights &lw, const float *x_norm, 
 		*exp_ids_out = std::move(exp_ids);
 	if (exp_weights_out)
 		*exp_weights_out = std::move(exp_weights);
+	return 0;
 }
 
 } /* namespace cinder::cpu_internal */

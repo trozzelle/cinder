@@ -279,11 +279,14 @@ int CpuRefBackend::run_mtp_step(const int32_t *token_ids, uint32_t pos, uint32_t
 		             n_tokens, d, cfg_.rms_eps);
 	}
 
-	if (mtp_layer_.is_moe)
-		run_moe_ffn(mtp_layer_, x_norm.data(), n_tokens, 0u, cfg_.n_experts,
-		            block_out.data());
-	else
+	if (mtp_layer_.is_moe) {
+		const int mrc = run_moe_ffn(mtp_layer_, x_norm.data(), n_tokens, 0u, cfg_.n_experts,
+		                            block_out.data());
+		if (mrc != 0)
+			return mrc;
+	} else {
 		run_swiglu_ffn(mtp_layer_, x_norm.data(), n_tokens, block_out.data());
+	}
 
 	if (mtp_layer_.uses_mhc) {
 		run_hc_combine(mtp_hidden.data(), block_out.data(), inject.data(), n_tokens);
@@ -388,11 +391,14 @@ int CpuRefBackend::run_mtp_step_glm5(const int32_t *token_ids, uint32_t pos, uin
 
 	rmsnorm_rows(hidden.data(), mtp_layer_.ffn_norm_w.data(), x_norm.data(), n_tokens, d,
 	             cfg_.rms_eps);
-	if (mtp_layer_.is_moe)
-		run_moe_ffn(mtp_layer_, x_norm.data(), n_tokens, 0u, cfg_.n_experts,
-		            block_out.data());
-	else
+	if (mtp_layer_.is_moe) {
+		const int mrc = run_moe_ffn(mtp_layer_, x_norm.data(), n_tokens, 0u, cfg_.n_experts,
+		                            block_out.data());
+		if (mrc != 0)
+			return mrc;
+	} else {
 		run_swiglu_ffn(mtp_layer_, x_norm.data(), n_tokens, block_out.data());
+	}
 	for (size_t i = 0u; i < hidden.size(); i++)
 		hidden[i] += block_out[i];
 

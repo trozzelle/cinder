@@ -170,7 +170,7 @@ void CpuRefBackend::run_hc_mix(const float *hidden, const CpuHcBlock &hc, uint32
 	const uint32_t d = cfg_.d_model;
 	const uint32_t mult = cfg_.hc_mult;
 	const uint32_t hc_dim = cfg_.residual_dim();
-	const uint32_t rank = cfg_.hc_low_rank;
+	const uint32_t rank = (hc.low_rank > 0u) ? hc.low_rank : cfg_.hc_low_rank;
 	const float inv_hc = 1.0f / static_cast<float>(mult);
 
 	/* Per-stream RMSNorm */
@@ -183,11 +183,28 @@ void CpuRefBackend::run_hc_mix(const float *hidden, const CpuHcBlock &hc, uint32
 		}
 	}
 
-	/* lo = silu((w_down @ xn) / hc) */
+	/* lo = silu((w_down @ xn) / hc), plus fused inject = (w_inject @ xn) / hc */
 	std::vector<float> lo(static_cast<size_t>(n_tokens) * rank);
-	matmul(xn.data(), n_tokens, hc.down, nullptr, lo.data());
-	for (float &v : lo)
-		v = silu_f32(v * inv_hc);
+	if (hc.is_fused) {
+		const uint32_t di_dim = rank + mult;
+		std::vector<float> di(static_cast<size_t>(n_tokens) * di_dim);
+		matmul(xn.data(), n_tokens, hc.down_inject, nullptr, di.data());
+		for (uint32_t t = 0; t < n_tokens; t++) {
+			const float *src = di.data() + static_cast<size_t>(t) * di_dim;
+			float *lo_t = lo.data() + static_cast<size_t>(t) * rank;
+			for (uint32_t r = 0; r < rank; r++)
+				lo_t[r] = silu_f32(src[r] * inv_hc);
+			if (inject_out && hc.has_inject) {
+				float *inj_t = inject_out + static_cast<size_t>(t) * mult;
+				for (uint32_t c = 0; c < mult; c++)
+					inj_t[c] = src[rank + c] * inv_hc;
+			}
+		}
+	} else {
+		matmul(xn.data(), n_tokens, hc.down, nullptr, lo.data());
+		for (float &v : lo)
+			v = silu_f32(v * inv_hc);
+	}
 
 	/* gate = w_up @ lo */
 	std::vector<float> gate(static_cast<size_t>(n_tokens) * hc_dim);
@@ -227,8 +244,8 @@ void CpuRefBackend::run_hc_mix(const float *hidden, const CpuHcBlock &hc, uint32
 		for (uint32_t i = 0; i < d; i++)
 			dst[i] *= inv_hc;
 	}
-	/* inject = (w_inject @ xn) / hc */
-	if (inject_out && hc.has_inject) {
+	/* inject = (w_inject @ xn) / hc (fused path already populated inject_out above) */
+	if (inject_out && hc.has_inject && !hc.is_fused) {
 		matmul(xn.data(), n_tokens, hc.inject, nullptr, inject_out);
 		const size_t n_inj = static_cast<size_t>(n_tokens) * mult;
 		for (size_t i = 0; i < n_inj; i++)

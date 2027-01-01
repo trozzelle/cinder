@@ -141,22 +141,33 @@ int eval_moe_cold_cpu(const ModelStore &store, const ModelConfig &cfg,
 		while (group_end < n_entries && entries[order[group_end]].global_expert == eid)
 			group_end++;
 
+		WeightBundle wb_gu_raw{}, wb_g_raw{}, wb_u_raw{}, wb_d_raw{};
 		WeightBundle wb_gu{}, wb_g{}, wb_u{}, wb_d{};
 		int rc = 0;
 		if (views.fused_gate_up) {
 			rc = store.materialize_expert_slice(*views.gate_up, eid, plane_scratch,
-			                                    wb_gu, nullptr);
+			                                    wb_gu_raw, nullptr);
+			if (rc == 0)
+				rc = unwrap_expert_compute_bundle(wb_gu_raw, d, 2u * d_ff_exp,
+				                                  wb_gu);
 		} else {
-			rc = store.materialize_expert_slice(*views.gate, eid, plane_scratch, wb_g,
-			                                    nullptr);
+			rc = store.materialize_expert_slice(*views.gate, eid, plane_scratch,
+			                                    wb_g_raw, nullptr);
+			if (rc == 0)
+				rc = unwrap_expert_compute_bundle(wb_g_raw, d, d_ff_exp, wb_g);
 			if (rc == 0) {
 				rc = store.materialize_expert_slice(*views.up, eid, up_scratch,
-				                                    wb_u, nullptr);
+				                                    wb_u_raw, nullptr);
+				if (rc == 0)
+					rc = unwrap_expert_compute_bundle(wb_u_raw, d, d_ff_exp,
+					                                  wb_u);
 			}
 		}
 		if (rc == 0) {
-			rc = store.materialize_expert_slice(*views.down, eid, down_scratch, wb_d,
-			                                    nullptr);
+			rc = store.materialize_expert_slice(*views.down, eid, down_scratch,
+			                                    wb_d_raw, nullptr);
+			if (rc == 0)
+				rc = unwrap_expert_compute_bundle(wb_d_raw, d_ff_exp, d, wb_d);
 		}
 		if (rc != 0)
 			return rc;

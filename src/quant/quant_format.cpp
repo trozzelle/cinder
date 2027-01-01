@@ -584,4 +584,26 @@ int validate_materialized_weight_bundle(const WeightBundle &wb, uint64_t expecte
 	return validate_weight_matrix(&tv, expected_in, expected_out);
 }
 
+int unwrap_expert_compute_bundle(const WeightBundle &storage_1exp, uint64_t K, uint64_t R,
+                                 WeightBundle &out_2d)
+{
+	out_2d = WeightBundle{};
+	const QuantCpuOps *ops = find_quant_cpu_ops(storage_1exp.format);
+	if (!ops)
+		return -ENOTSUP;
+	if (ops->unwrap_expert)
+		return ops->unwrap_expert(storage_1exp, K, R, out_2d);
+	if (!storage_1exp.materialized || storage_1exp.n_planes == 0u ||
+	    storage_1exp.n_planes > kMaxWeightPlanes)
+		return -EINVAL;
+	WeightBundle tmp = storage_1exp;
+	for (uint32_t p = 0u; p < tmp.n_planes; p++)
+		tmp.planes[p].expert_stride = 0u;
+	const int rc = validate_materialized_weight_bundle(tmp, K, R);
+	if (rc != 0)
+		return rc;
+	out_2d = tmp;
+	return 0;
+}
+
 } /* namespace cinder */

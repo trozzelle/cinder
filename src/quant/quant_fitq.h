@@ -196,6 +196,9 @@ void fitq_apply_signs_f64(double *v, const uint32_t *sign_bits, uint64_t n);
 
 int fitq_validate_bundle(const WeightBundle &wb, uint32_t K, uint32_t R, bool is_expert);
 
+int fitq_unwrap_expert_compute_bundle(const WeightBundle &storage_1exp, uint64_t K, uint64_t R,
+                                      WeightBundle &out_2d);
+
 /*
  * Shared host-side FITQ weight geometry and launch-planning primitives consumed
  * identically by Metal (engine/metal_quant_fitq.mm) and HIP (engine/hip_quant_fitq.cpp)
