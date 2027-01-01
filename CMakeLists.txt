@@ -67,7 +67,9 @@ target_link_libraries(cinder_core PUBLIC cinder_base)
 
 # L2Q: src/quant
 add_library(cinder_quant STATIC
-  src/quant/ggml_dequant.cpp src/quant/quant_awq_gptq.cpp src/quant/quant_encode.cpp
+  src/quant/ggml_dequant.cpp src/quant/ggml_dequant_iq_tables_s.cpp
+  src/quant/ggml_dequant_iq_tables_x.cpp src/quant/ggml_dequant_superblocks.cpp
+  src/quant/quant_awq_gptq.cpp src/quant/quant_encode.cpp
   src/quant/quant_exl3.cpp src/quant/quant_fitq.cpp src/quant/quant_format.cpp
   src/quant/quant_fp4.cpp src/quant/quant_fp8.cpp src/quant/quant_ggml.cpp
   src/quant/quant_mlx.cpp src/quant/quant_ple.cpp
@@ -75,20 +77,24 @@ add_library(cinder_quant STATIC
 target_link_libraries(cinder_quant PUBLIC cinder_core)
 
 # L2F: src/formats
+include(src/formats/dflash2/sources.cmake)
 include(src/formats/fitq/sources.cmake)
 include(src/formats/gguf/sources.cmake)
 include(src/formats/hf_config/sources.cmake)
+include(src/formats/manifest/sources.cmake)
 add_library(cinder_formats STATIC
   src/formats/awq_gptq_safetensors.cpp src/formats/compressed_tensors_safetensors.cpp
-  src/formats/dflash2_model.cpp src/formats/eagle3_model.cpp src/formats/encoder_model.cpp
+  src/formats/eagle3_model.cpp src/formats/encoder_model.cpp
   src/formats/exl3_safetensors.cpp src/formats/fp4_safetensors.cpp
   src/formats/fp8_safetensors.cpp src/formats/gguf_writer.cpp
   src/formats/lora.cpp src/formats/mlx_safetensors.cpp
-  src/formats/model_store.cpp src/formats/model_weight_manifest.cpp
+  src/formats/model_store.cpp
   src/formats/safetensors_hf.cpp src/formats/weight_materializer.cpp
+  ${CINDER_DFLASH2_SRCS}
   ${CINDER_FITQ_SRCS}
   ${CINDER_GGUF_SRCS}
   ${CINDER_HF_CONFIG_SRCS}
+  ${CINDER_MANIFEST_SRCS}
 )
 target_link_libraries(cinder_formats PUBLIC cinder_quant)
 
@@ -298,12 +304,16 @@ target_link_libraries(cinder_runtime PUBLIC
 # ---------------------------------------------------------------------------
 # L7: Scope Engine/Server, HTTP Serving Stack, Zero-GPU CLI
 # ---------------------------------------------------------------------------
+include(src/scope/fit/sources.cmake)
+include(src/scope/jobs/sources.cmake)
+include(src/scope/router/sources.cmake)
 add_library(cinder_scope STATIC
-  src/scope/scope_fit.cpp
-  src/scope/scope_jobs.cpp
+  ${CINDER_SCOPE_FIT_SRCS}
+  ${CINDER_SCOPE_JOBS_SRCS}
   src/scope/scope_live.cpp
-  src/scope/scope_router.cpp
+  ${CINDER_SCOPE_ROUTER_SRCS}
   src/scope/scope_server.cpp
+  src/scope/scope_server_hooks.cpp
 )
 target_link_libraries(cinder_scope PUBLIC cinder_runtime cinder_scope_store)
 
