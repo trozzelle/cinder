@@ -469,7 +469,10 @@ def check_no_duplicate_http_transport(
                     errs.append(
                         f"{rel}:{ln}: duplicate HTTP/auth/CORS definition '{name}' outside src/base/http_transport{{.h,/}}"
                     )
-        for ln, txt in find_line_matches(code, class_pat):
+        code_no_lit = _strip_cpp_literals(code)
+        for m in class_pat.finditer(code_no_lit):
+            ln = code_no_lit[: m.start()].count("\n") + 1
+            txt = " ".join(m.group(0).split())
             if is_owner:
                 class_owners.append((rel, ln, txt))
             else:
@@ -1262,7 +1265,7 @@ def run_self_tests() -> None:
         ),
         "src/base/http_transport.h": (
             '#pragma once\n#include "base/net_socket.h"\n'
-            "class IncrementalChunkDecoder {\n};\n"
+            "class IncrementalChunkDecoder\n{\n};\n"
         ),
         "src/base/http_transport/internal/http_transport_internal.h": (
             '#pragma once\n#include "base/http_transport.h"\n'
@@ -1766,10 +1769,17 @@ def run_self_tests() -> None:
     errs = check_all(
         with_file(
             "src/base/http_transport/internal/http_transport_internal.h",
-            '#pragma once\n#include "base/http_transport.h"\nclass IncrementalChunkDecoder {\n};\n',
+            '#pragma once\n#include "base/http_transport.h"\nclass IncrementalChunkDecoder\n{\n};\n',
         )
     )
     assert len(errs) == 1 and "IncrementalChunkDecoder" in errs[0] and "http_transport_internal.h" in errs[0], errs
+    errs = check_all(
+        with_file(
+            "src/cli/cinder_router.cpp",
+            "class IncrementalChunkDecoder\n{\n};\n",
+        )
+    )
+    assert len(errs) == 1 and "IncrementalChunkDecoder" in errs[0] and "cinder_router.cpp" in errs[0], errs
 
     # Transitive zero-GPU checks across http_transport, net_socket, and log.
     errs = check_all(
