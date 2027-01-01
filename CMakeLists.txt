@@ -54,8 +54,10 @@ if(APPLE)
 endif()
 
 # L1: src/core
+include(src/core/engine_options/sources.cmake)
 add_library(cinder_core STATIC
-  src/core/engine_options.cpp src/core/glm5_model.cpp src/core/mla_model.cpp
+  ${CINDER_ENGINE_OPTIONS_SRCS}
+  src/core/glm5_model.cpp src/core/mla_model.cpp
   src/core/rope_math.cpp src/core/snapshot_disk_codec.cpp
 )
 target_link_libraries(cinder_core PUBLIC cinder_base)
@@ -88,6 +90,7 @@ target_link_libraries(cinder_formats PUBLIC cinder_quant)
 include(src/text/grammar/sources.cmake)
 include(src/text/jinja/sources.cmake)
 include(src/text/tokenizer/sources.cmake)
+include(src/text/tool_call/sources.cmake)
 add_library(cinder_text STATIC
   src/text/encoder_tokenizer.cpp
   ${CINDER_GRAMMAR_SRCS}
@@ -96,7 +99,8 @@ add_library(cinder_text STATIC
   src/text/prediction_cursor.cpp src/text/sampling.cpp
   src/text/thinking_budget.cpp
   ${CINDER_TOKENIZER_SRCS}
-  src/text/tool_call.cpp src/text/tool_call_grammar.cpp
+  ${CINDER_TOOL_CALL_SRCS}
+  src/text/tool_call_grammar.cpp
 )
 target_link_libraries(cinder_text PUBLIC cinder_formats)
 

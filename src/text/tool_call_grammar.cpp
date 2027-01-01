@@ -7,7 +7,7 @@
  *   - Kimi K2 JSON, Mistral (v3 JSON array + v11 [ARGS]), DeepSeek (V3 + V3.1)
  *   - Gemma (<start_function_call>call:NAME{k:<escape>v<escape>,...}<end_function_call>)
  */
-#include "text/tool_call_internal.h"
+#include "text/internal/tool_call_internal.h"
 
 #include <algorithm>
 #include <cerrno>
