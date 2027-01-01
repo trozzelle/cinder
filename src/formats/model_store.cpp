@@ -424,11 +424,26 @@ void ModelStore::for_each_fingerprint_source(
 			return;
 		const uint64_t rows   = (tv.ndims >= 2u) ? tv.dims[1] : 1u;
 		const bool     is_exp = (tv.ndims >= 3u && tv.dims[2] > 1u);
-		uint64_t plane_bytes  = 0u;
-		if (weight_plane_byte_span(wb.planes[0], rows, is_exp, plane_bytes) != 0 ||
-		    plane_bytes == 0u)
-			return;
-		fn(name, wb.planes[0].data, static_cast<size_t>(plane_bytes));
+		size_t span_bytes = 0u;
+		if (is_exp) {
+			uint64_t exp_stride = 0u;
+			size_t byte_off = 0u, slice_len = 0u;
+			if (tv.dims[2] > std::numeric_limits<uint32_t>::max() ||
+			    weight_plane_expert_slice_span(wb.planes[0], rows, 0u,
+			                                   static_cast<uint32_t>(tv.dims[2]),
+			                                   exp_stride, byte_off, slice_len) != 0 ||
+			    byte_off != 0u || slice_len == 0u)
+				return;
+			span_bytes = slice_len;
+		} else {
+			uint64_t plane_bytes = 0u;
+			if (weight_plane_byte_span(wb.planes[0], rows, false, plane_bytes) != 0 ||
+			    plane_bytes == 0u ||
+			    plane_bytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max()))
+				return;
+			span_bytes = static_cast<size_t>(plane_bytes);
+		}
+		fn(name, wb.planes[0].data, span_bytes);
 	});
 }
 

@@ -115,6 +115,28 @@ public:
 };
 
 /*
+ * Returns false if `req` carries explicit dimensions or a pre-sliced bundle
+ * that disagree with the canonical `stored` view owned by a recipe store.
+ * Guards recipe-backed stores against callers passing a sliced TensorView
+ * (still carrying the parent's `name`) back into materialize_bundle().
+ */
+inline bool tensor_view_shape_matches(const TensorView &req, const TensorView &stored)
+{
+	if (req.ndims == 0u)
+		return true;
+	if (req.ndims != stored.ndims)
+		return false;
+	for (uint32_t d = 0u; d < req.ndims && d < 4u; d++) {
+		if (req.dims[d] != stored.dims[d])
+			return false;
+	}
+	if (req.bundle.n_planes > 0u && stored.bundle.n_planes > 0u &&
+	    req.bundle.planes[0].tile_row_phase != stored.bundle.planes[0].tile_row_phase)
+		return false;
+	return true;
+}
+
+/*
  * Auto-detects checkpoint container and quantization format (GGUF magic vs.
  * safetensors config.json / quantization_config.json) and opens the matching
  * ModelStore adapter (GGUF, MLX Affine, FP8, or EXL3). Returns -ENOTSUP for

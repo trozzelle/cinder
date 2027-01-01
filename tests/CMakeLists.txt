@@ -123,6 +123,7 @@ cinder_add_test(NAME test_engine_kv_swap SRCS runtime/test_engine_kv_swap.cpp LI
 cinder_add_test(NAME test_engine_moe_cache SRCS backend/cpu/test_engine_moe_cache.cpp LIBS cinder_backend_cpu LABELS cpu)
 cinder_add_test(NAME test_cpu_oracle_regressions SRCS backend/cpu/test_cpu_oracle_regressions.cpp LIBS cinder_backend_cpu LABELS cpu)
 cinder_add_test(NAME test_snapshot_disk_codec SRCS unit/formats/test_snapshot_disk_codec.cpp LIBS cinder_backend_cpu LABELS cpu)
+cinder_add_test(NAME test_store_slice_and_fingerprint SRCS unit/formats/test_store_slice_and_fingerprint.cpp LIBS cinder_runtime LABELS cpu ARGS $<TARGET_FILE:test_mock_hip> DEPENDS_TARGETS test_mock_hip)
 cinder_add_test(NAME test_prefix_disk_store SRCS unit/formats/test_prefix_disk_store.cpp LIBS cinder_runtime LABELS cpu)
 cinder_add_test(NAME test_device_runtimes SRCS backend/hip/test_device_runtimes.cpp LIBS cinder_runtime LABELS cpu ARGS $<TARGET_FILE:test_mock_hip> $<TARGET_FILE:test_mock_cuda> DEPENDS_TARGETS test_mock_cuda test_mock_hip)
 include(backend/hip/hip_mock_target.cmake)

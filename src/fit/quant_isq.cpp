@@ -797,21 +797,21 @@ int IsqModelStore::materialize_bundle(const TensorView &tv,
 		return -EINVAL;
 	auto it = index_.find(tv.name);
 	if (it == index_.end()) {
-		if (const TensorView *aliased = inner_->find_tensor(tv.name)) {
-			auto it2 = index_.find(aliased->name);
-			if (it2 == index_.end())
-				return inner_->materialize_bundle(*aliased, plane_scratch, out,
-				                                  err);
-			it = it2;
-		} else {
-			set_err(err, "tensor not found in IsqModelStore: " + tv.name);
+		const TensorView *aliased = inner_->find_tensor(tv.name);
+		if (!aliased)
 			return -ENOENT;
+		it = index_.find(aliased->name);
+		if (it == index_.end()) {
+			if (!tensor_view_shape_matches(tv, *aliased))
+				return -EINVAL;
+			return inner_->materialize_bundle(*aliased, plane_scratch, out, err);
 		}
 	}
 	const Entry &e = entries_[it->second];
-	if (!e.quantized)
-		return inner_->materialize_bundle(e.src_view, plane_scratch, out, err);
-	return quantize_entry(e, plane_scratch, out, err);
+	if (!tensor_view_shape_matches(tv, e.view))
+		return -EINVAL;
+	return e.quantized ? quantize_entry(e, plane_scratch, out, err)
+	                   : inner_->materialize_bundle(e.src_view, plane_scratch, out, err);
 }
 
 int IsqModelStore::materialize_expert_slice(const TensorView &tv, uint32_t expert_id,
