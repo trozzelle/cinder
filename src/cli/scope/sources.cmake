@@ -1,0 +1,9 @@
+set(CINDER_CLI_SCOPE_SRCS
+  "${CMAKE_SOURCE_DIR}/src/cli/scope/cli_scope_args.cpp"
+  "${CMAKE_SOURCE_DIR}/src/cli/scope/cli_scope_args_workflows.cpp"
+  "${CMAKE_SOURCE_DIR}/src/cli/scope/cli_scope_http.cpp"
+  "${CMAKE_SOURCE_DIR}/src/cli/scope/cli_scope_inspect.cpp"
+  "${CMAKE_SOURCE_DIR}/src/cli/scope/cli_scope_jobs.cpp"
+  "${CMAKE_SOURCE_DIR}/src/cli/scope/cli_scope_status_switch.cpp"
+  "${CMAKE_SOURCE_DIR}/src/cli/scope/cli_scope_workflows.cpp"
+)
