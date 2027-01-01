@@ -31,12 +31,17 @@ int CpuRefBackend::load_hc_from_manifest(const ModelStore &store, const MhcWeigh
 		return -EIO;
 	tmp.up = *wu;
 
+	const uint32_t low_rank = (m.low_rank > 0u) ? m.low_rank : cfg_.hc_low_rank;
+	if (low_rank == 0u)
+		return -EINVAL;
+	tmp.low_rank = low_rank;
+
 	if (m.is_fused) {
 		const TensorView *wdi = materialize_view(store, m.down_inject);
 		if (!wdi)
 			return -EIO;
-		tmp.down = slice_matrix_rows(*wdi, 0u, m.low_rank);
-		tmp.inject = slice_matrix_rows(*wdi, m.low_rank, cfg_.hc_mult);
+		tmp.down_inject = *wdi;
+		tmp.is_fused = true;
 		tmp.has_inject = true;
 	} else {
 		const TensorView *wd = materialize_view(store, m.down);

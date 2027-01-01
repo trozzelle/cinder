@@ -446,9 +446,7 @@ int validate_mixed_expert_planes(const WeightBundle &wb, uint32_t K, uint32_t R)
 	return 0;
 }
 
-/* -------------------------------------------------------------------------- */
-/* QuantCpuOps callbacks                                                       */
-/* -------------------------------------------------------------------------- */
+/* QuantCpuOps callbacks */
 
 int fitq_validate_matrix(const TensorView &tv,
 			 uint64_t expected_in,
@@ -948,14 +946,9 @@ float fitq_dot_row(const WeightBundle &b,
 }
 
 const QuantCpuOps kFitqCpuOps = {
-	WeightFormat::Fitq,
-	"fitq",
-	&fitq_validate_matrix,
-	&fitq_validate_expert,
-	&fitq_slice_rows,
-	&fitq_slice_expert,
-	&fitq_dequant_row,
-	&fitq_dot_row,
+	WeightFormat::Fitq,    "fitq",           &fitq_validate_matrix,
+	&fitq_validate_expert, &fitq_slice_rows, &fitq_slice_expert,
+	&fitq_dequant_row,     &fitq_dot_row,    &fitq_unwrap_expert_compute_bundle,
 };
 
 } /* namespace */

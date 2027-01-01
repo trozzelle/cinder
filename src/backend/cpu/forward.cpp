@@ -108,8 +108,11 @@ int CpuRefBackend::run_layer_range_slot(uint32_t layer_start, uint32_t layer_end
 			                             inject, reads_ptr, tap_capture);
 			if (rc != 0)
 				return rc;
-			run_layer_post_attn_and_ffn(l, layers_[idx], n_tokens,
-			                            /*batched=*/false, x_norm, block_out, inject);
+			rc = run_layer_post_attn_and_ffn(l, layers_[idx], n_tokens,
+			                                 /*batched=*/false, x_norm, block_out,
+			                                 inject);
+			if (rc != 0)
+				return rc;
 		}
 		if (!pending_deepstack_.empty()) {
 			auto ds = pending_deepstack_.find(l);
@@ -247,8 +250,11 @@ int CpuRefBackend::run_layer_range_batched_impl(uint32_t layer_start, uint32_t l
 			                                inject, reads_ptr);
 			if (rc != 0)
 				return rc;
-			run_layer_post_attn_and_ffn(l, layers_[idx], n_items,
-			                            /*batched=*/true, x_norm, block_out, inject);
+			rc = run_layer_post_attn_and_ffn(l, layers_[idx], n_items,
+			                                 /*batched=*/true, x_norm, block_out,
+			                                 inject);
+			if (rc != 0)
+				return rc;
 		}
 		scope_apply_steering(l, 0u, items, n_items, /*batched=*/true);
 		if (want_scope) {
@@ -396,11 +402,11 @@ int CpuRefBackend::run_layer_attn_batched(size_t idx, const BatchItem *items, ui
 	return 0;
 }
 
-void CpuRefBackend::run_layer_post_attn_and_ffn(uint32_t layer, const CpuLayerWeights &lw,
-                                                uint32_t n_tokens, bool batched,
-                                                std::vector<float> &x_norm,
-                                                std::vector<float> &block_out,
-                                                std::vector<float> &inject)
+int CpuRefBackend::run_layer_post_attn_and_ffn(uint32_t layer, const CpuLayerWeights &lw,
+                                               uint32_t n_tokens, bool batched,
+                                               std::vector<float> &x_norm,
+                                               std::vector<float> &block_out,
+                                               std::vector<float> &inject)
 {
 	const uint32_t d = cfg_.d_model;
 	const float res_scale = cfg_.residual_scale;
@@ -425,7 +431,7 @@ void CpuRefBackend::run_layer_post_attn_and_ffn(uint32_t layer, const CpuLayerWe
 			for (size_t i = 0u; i < total; i++)
 				hidden_[i] *= lw.layer_output_scale;
 		}
-		return;
+		return 0;
 	}
 
 	if (cfg_.moe_parallel_dense && lw.is_moe) {
@@ -446,8 +452,11 @@ void CpuRefBackend::run_layer_post_attn_and_ffn(uint32_t layer, const CpuLayerWe
 		rmsnorm_rows(hidden_.data(), lw.ffn_pre_norm_2_w.data(), x_norm.data(), n_tokens, d,
 		             cfg_.rms_eps);
 		std::memset(block_out.data(), 0, block_out.size() * sizeof(float));
-		run_moe_routed_subset(lw, x_norm.data(), n_tokens, exp_ids.data(),
-		                      exp_weights.data(), exp_start_, exp_end_, block_out.data());
+		const int moe_rc = run_moe_routed_subset(lw, x_norm.data(), n_tokens,
+		                                         exp_ids.data(), exp_weights.data(),
+		                                         exp_start_, exp_end_, block_out.data());
+		if (moe_rc != 0)
+			return moe_rc;
 		rmsnorm_rows(block_out.data(), lw.ffn_post_norm_2_w.data(), block_out.data(),
 		             n_tokens, d, cfg_.rms_eps);
 
@@ -480,9 +489,11 @@ void CpuRefBackend::run_layer_post_attn_and_ffn(uint32_t layer, const CpuLayerWe
 			std::vector<int32_t> exp_ids;
 			std::vector<float> exp_weights;
 			const bool cap_route = scope_wants_routing(n_tokens, batched);
-			run_moe_ffn(lw, x_norm.data(), n_tokens, exp_start_, exp_end_,
-			            block_out.data(), cap_route ? &exp_ids : nullptr,
-			            cap_route ? &exp_weights : nullptr);
+			const int moe_rc = run_moe_ffn(
+				lw, x_norm.data(), n_tokens, exp_start_, exp_end_, block_out.data(),
+				cap_route ? &exp_ids : nullptr, cap_route ? &exp_weights : nullptr);
+			if (moe_rc != 0)
+				return moe_rc;
 			if (cap_route)
 				scope_record_routing(layer, exp_ids, exp_weights, n_tokens,
 				                     batched);
@@ -509,6 +520,7 @@ void CpuRefBackend::run_layer_post_attn_and_ffn(uint32_t layer, const CpuLayerWe
 		for (size_t i = 0u; i < total; i++)
 			hidden_[i] *= lw.layer_output_scale;
 	}
+	return 0;
 }
 
 } /* namespace cinder::cpu_internal */

@@ -41,9 +41,12 @@ class CpuSidecarHost;
 
 struct CpuHcBlock {
 	std::vector<float> norm_w; /* [hc_mult * d_model] */
-	TensorView down;           /* [hc_mult * d_model, hc_low_rank] */
-	TensorView up;             /* [hc_low_rank, hc_mult * d_model] */
+	TensorView down;           /* [hc_mult * d_model, low_rank] */
+	TensorView up;             /* [low_rank, hc_mult * d_model] */
 	TensorView inject;         /* [hc_mult * d_model, hc_mult] (unused on head) */
+	TensorView down_inject;    /* fused [hc_mult * d_model, low_rank + hc_mult] */
+	uint32_t low_rank = 0u;
+	bool is_fused = false;
 	bool has_inject = false;
 };
 
@@ -442,10 +445,11 @@ private:
 	                           std::vector<float> &x_norm, std::vector<float> &block_out,
 	                           std::vector<float> &attn_inject,
 	                           float *read_shares_out = nullptr);
-	void run_layer_post_attn_and_ffn(uint32_t layer, const CpuLayerWeights &lw,
-	                                 uint32_t n_tokens, bool batched,
-	                                 std::vector<float> &x_norm, std::vector<float> &block_out,
-	                                 std::vector<float> &inject);
+	[[nodiscard]] int run_layer_post_attn_and_ffn(uint32_t layer, const CpuLayerWeights &lw,
+	                                              uint32_t n_tokens, bool batched,
+	                                              std::vector<float> &x_norm,
+	                                              std::vector<float> &block_out,
+	                                              std::vector<float> &inject);
 	int compute_gemma4_ple_tokens(const int32_t *token_ids, uint32_t n_tokens, bool batched);
 	void altup_expand_rows(float *res_buf, uint32_t n_tokens) const;
 	void altup_unembed_rows(const float *res_buf, uint32_t n_tokens, float *out_rows) const;
@@ -568,16 +572,16 @@ private:
 	                    float *out_ffn) const;
 	void run_moe_router(const CpuLayerWeights &lw, const float *x_norm, uint32_t n_tokens,
 	                    std::vector<int32_t> &exp_ids, std::vector<float> &exp_weights) const;
-	void run_moe_routed_subset(const CpuLayerWeights &lw, const float *x_norm,
-	                           uint32_t n_tokens, const int32_t *exp_ids,
-	                           const float *exp_weights, uint32_t own_start, uint32_t own_end,
-	                           float *out_acc) const;
+	[[nodiscard]] int run_moe_routed_subset(const CpuLayerWeights &lw, const float *x_norm,
+	                                        uint32_t n_tokens, const int32_t *exp_ids,
+	                                        const float *exp_weights, uint32_t own_start,
+	                                        uint32_t own_end, float *out_acc) const;
 	void accumulate_shared_expert(const CpuLayerWeights &lw, const float *x_norm,
 	                              uint32_t n_tokens, float *out_acc) const;
-	void run_moe_ffn(const CpuLayerWeights &lw, const float *x_norm, uint32_t n_tokens,
-	                 uint32_t exp_start, uint32_t exp_end, float *out_ffn,
-	                 std::vector<int32_t> *exp_ids_out = nullptr,
-	                 std::vector<float> *exp_weights_out = nullptr) const;
+	[[nodiscard]] int run_moe_ffn(const CpuLayerWeights &lw, const float *x_norm,
+	                              uint32_t n_tokens, uint32_t exp_start, uint32_t exp_end,
+	                              float *out_ffn, std::vector<int32_t> *exp_ids_out = nullptr,
+	                              std::vector<float> *exp_weights_out = nullptr) const;
 	bool scope_active_for_step(uint32_t n_tokens, bool batched) const;
 	bool scope_wants_writes(uint32_t n_tokens, bool batched) const;
 	bool scope_wants_routing(uint32_t n_tokens, bool batched) const;

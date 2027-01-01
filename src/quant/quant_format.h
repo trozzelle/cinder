@@ -57,6 +57,9 @@ struct QuantCpuOps {
 			 uint64_t row_idx,
 			 const float *x,
 			 uint64_t ne0) = nullptr;
+
+	int (*unwrap_expert)(const WeightBundle &storage_1exp, uint64_t K, uint64_t R,
+	                     WeightBundle &out_2d) = nullptr;
 };
 
 /* Lookup a registered CPU format handler (built-ins: GgmlBlock, MlxAffine, Fp8Block2D, Exl3, Fp4, Fitq). */
@@ -225,6 +228,14 @@ int slice_weight_expert_2d(const TensorView &t3d,
 			   uint64_t row_off,
 			   uint64_t n_rows,
 			   TensorView &out);
+
+/*
+ * Unwrap a materialized 1-expert storage WeightBundle produced by
+ * ModelStore::materialize_expert_slice() into a canonical 2D compute
+ * WeightBundle [R, K] suitable for dot_weight_row() / dequant_weight_row().
+ */
+[[nodiscard]] int unwrap_expert_compute_bundle(const WeightBundle &storage_1exp, uint64_t K,
+                                               uint64_t R, WeightBundle &out_2d);
 
 inline constexpr size_t kGgmlTypeCount = 26u;
 

@@ -221,9 +221,11 @@ int CpuRefBackend::run_layer_split_moe_local(uint32_t layer, uint32_t n_tokens)
 		return 0;
 	}
 	if (lw.is_moe) {
-		run_moe_routed_subset(lw, split_x_norm_.data(), n_tokens, split_exp_ids_.data(),
-		                      split_exp_weights_.data(), exp_start_, exp_end_,
-		                      split_local_out_.data());
+		const int rc = run_moe_routed_subset(
+			lw, split_x_norm_.data(), n_tokens, split_exp_ids_.data(),
+			split_exp_weights_.data(), exp_start_, exp_end_, split_local_out_.data());
+		if (rc != 0)
+			return rc;
 
 		if (lw.has_shared_expert)
 			accumulate_shared_expert(lw, split_x_norm_.data(), n_tokens,
@@ -394,8 +396,10 @@ int CpuRefBackend::run_moe_experts_from_shared(uint32_t layer, uint32_t n_tokens
 	read_floats_wire(base + in_offset, x_in.data(), n_elems, wire_f32);
 
 	std::vector<float> partial_out(n_elems, 0.0f);
-	run_moe_routed_subset(lw, x_in.data(), n_tokens, exp_ids.data(), exp_weights.data(),
-	                      exp_start_, exp_end_, partial_out.data());
+	rc = run_moe_routed_subset(lw, x_in.data(), n_tokens, exp_ids.data(), exp_weights.data(),
+	                           exp_start_, exp_end_, partial_out.data());
+	if (rc != 0)
+		return rc;
 
 	write_floats_wire(base + out_offset, partial_out.data(), n_elems, wire_f32);
 	return 0;
