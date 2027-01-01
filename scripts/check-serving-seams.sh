@@ -787,9 +787,7 @@ def _split_cpp_init_fields(row: str) -> list[str]:
 def _bound_engine_flags_from_repo(
     root: pathlib.Path, *, min_cli_exposed: int = 1
 ) -> frozenset[str]:
-    split_specs = root / "src/core/engine_options/option_specs.cpp"
-    legacy_cpp = root / "src/core/engine_options.cpp"
-    opt_cpp = split_specs if split_specs.is_file() else legacy_cpp
+    opt_cpp = root / "src/core/engine_options/option_specs.cpp"
     if not opt_cpp.is_file():
         raise ValueError("missing src/core/engine_options/option_specs.cpp")
     opt_rel = opt_cpp.relative_to(root).as_posix()
@@ -999,7 +997,7 @@ def check_centralized_bound_engine_options(
     for p in sorted(set(files)):
         rel = p.relative_to(root).as_posix()
         if (
-            rel in ("src/core/engine_options.h", "src/core/engine_options.cpp", "src/fit/cli_options.h")
+            rel in ("src/core/engine_options.h", "src/fit/cli_options.h")
             or rel.startswith("src/core/engine_options/")
         ):
             continue
@@ -1037,10 +1035,8 @@ def _zero_gpu_entries(root: pathlib.Path) -> tuple[str, ...]:
     eng_opt_dir = root / "src/core/engine_options"
     if eng_opt_dir.is_dir():
         for p in sorted(eng_opt_dir.rglob("*")):
-            if p.is_file() and p.suffix in (".h", ".hpp", ".cpp"):
+            if p.is_file() and p.suffix in (".h", ".hpp", ".c", ".cc", ".cpp", ".m", ".mm"):
                 entries.append(p.relative_to(root).as_posix())
-    elif (root / "src/core/engine_options.cpp").is_file():
-        entries.append("src/core/engine_options.cpp")
     entries.extend(
         (
             "src/fit/cli_options.h",
@@ -1053,7 +1049,12 @@ def _zero_gpu_entries(root: pathlib.Path) -> tuple[str, ...]:
 
 def run_repo_checks(root: pathlib.Path) -> list[str]:
     errors: list[str] = []
-    for req in ("src/base/http_transport.h", "src/base/http_transport.cpp", "src/core/engine_options.h"):
+    for req in (
+        "src/base/http_transport.h",
+        "src/base/http_transport.cpp",
+        "src/core/engine_options.h",
+        "src/core/engine_options/option_specs.cpp",
+    ):
         if not (root / req).is_file():
             errors.append(f"missing expected file: {req}")
 
@@ -1077,7 +1078,7 @@ def _write_tree(root: pathlib.Path, files: dict[str, str]) -> None:
 
 def run_self_tests() -> None:
     real_rows_sample = (
-        '#include "engine_options.h"\n'
+        '#include "core/engine_options.h"\n'
         "namespace cinder {\n"
         "constexpr EngineOptionSpec kEngineOptionSpecs[] = {\n"
         '    {"--host", OptionValueKind::String, true, "", false, false, "", OptionHelpGroup::ServerOnly, "<addr>", "Listen address (server)"},\n'
@@ -1102,7 +1103,7 @@ def run_self_tests() -> None:
         "src/base/http_transport.cpp": '#include "base/http_transport.h"\n',
         "src/core/kv_types.h": "#pragma once\n#include <cstdint>\n",
         "src/core/engine_options.h": '#pragma once\n#include "core/kv_types.h"\n',
-        "src/core/engine_options.cpp": real_rows_sample,
+        "src/core/engine_options/option_specs.cpp": real_rows_sample,
         "src/fit/model_fit.h": "#pragma once\nusing FitExecMode = ExecMode;\n",
         "src/server/server.cpp": '#include "base/http_transport.h"\nvoid ok() {}\n',
         "src/scope/scope_server.cpp": (
@@ -1287,9 +1288,9 @@ def run_self_tests() -> None:
     assert len(errs) == 1 and "IsqScheme::Q8_0" in errs[0], errs
 
     # 6. Centralized bound engine option schema checks + fail-closed extraction + anti-bypass.
-    errs = check_all(with_file("src/core/engine_options.cpp", "namespace cinder { int x = 0; }\n"))
+    errs = check_all(with_file("src/core/engine_options/option_specs.cpp", "namespace cinder { int x = 0; }\n"))
     assert len(errs) == 1 and "kEngineOptionSpecs extraction failed" in errs[0], errs
-    errs = check_all(with_file("src/core/engine_options.cpp", "constexpr EngineOptionSpec kEngineOptionSpecs[] = { { \"--model\", \n"))
+    errs = check_all(with_file("src/core/engine_options/option_specs.cpp", "constexpr EngineOptionSpec kEngineOptionSpecs[] = { { \"--model\", \n"))
     assert len(errs) == 1 and "kEngineOptionSpecs extraction failed" in errs[0], errs
     errs = check_all(base, min_cli_exposed=99)
     assert len(errs) == 1 and "expected >= 99" in errs[0], errs
@@ -1323,13 +1324,13 @@ def run_self_tests() -> None:
     )
     assert len(errs) == 4 and all("ad-hoc bound option branch" in e for e in errs), errs
     # Also verify a long reversed bound flag matches quickly when present in kEngineOptionSpecs[].
-    long_flag_opts = base["src/core/engine_options.cpp"].replace(
+    long_flag_opts = base["src/core/engine_options/option_specs.cpp"].replace(
         '"--split-layer"', '"--prefix-cache-disk-writes-gb"'
     )
     errs = check_all(
         {
             **base,
-            "src/core/engine_options.cpp": long_flag_opts,
+            "src/core/engine_options/option_specs.cpp": long_flag_opts,
             "src/fit/cli_options.h": base["src/fit/cli_options.h"]
             + 'bool chk_long(const char *c) { return strcmp("--prefix-cache-disk-writes-gb", c) == 0; }\n',
         }
@@ -1459,13 +1460,17 @@ def run_self_tests() -> None:
     assert len(errs) == 1 and "src/cli/device_pool/device_pool_extra_dup.cpp" in errs[0] and "parse_extra_args_via_schema()" in errs[0], errs
 
     # Split src/core/engine_options/ positive + negative checks.
-    split_opt_base = {k: v for k, v in split_base.items() if k != "src/core/engine_options.cpp"}
+    split_opt_base = dict(split_base)
     split_opt_base["src/core/engine_options/internal/engine_options_internal.h"] = (
         '#pragma once\n#include "core/engine_options.h"\n'
     )
     split_opt_base["src/core/engine_options/option_binders_placement_kv.cpp"] = (
         '#include "core/engine_options/internal/engine_options_internal.h"\n'
-        'void emit_vis(std::vector<std::string> &out) { out.emplace_back("--no-vision"); if (out[0] == "--mode") {} }\n'
+        'bool chk_many(const std::string &a) {\n'
+        '  return a == "--model" || a == "--mode" || a == "--auto-policy" ||\n'
+        '         a == "--context-len" || a == "--kv-type" || a == "--kv-type-k" ||\n'
+        '         a == "--kv-type-v";\n'
+        '}\n'
     )
     split_opt_base["src/core/engine_options/option_binders_runtime_media.cpp"] = (
         '#include "core/engine_options/internal/engine_options_internal.h"\n'
@@ -1522,6 +1527,24 @@ def run_self_tests() -> None:
     assert errs == []
     errs = check_all(with_split_opt("src/cli/cinder_bench.cpp", "bool is_valid_kv_type(std::string_view) { return true; }\n"))
     assert len(errs) == 1 and "is_valid_kv_type" in errs[0], errs
+    errs = check_all(
+        with_split_opt(
+            "src/core/engine_options/bad_metal.mm",
+            "#import <Metal/Metal.h>\n",
+        )
+    )
+    assert any("bad_metal.mm" in e and "Metal" in e for e in errs), errs
+    errs = check_all(
+        with_split_opt(
+            "src/core/engine_options.cpp",
+            'bool stray(const std::string &a) {\n'
+            '  return a == "--model" || a == "--mode" || a == "--auto-policy" ||\n'
+            '         a == "--context-len" || a == "--kv-type" || a == "--kv-type-k" ||\n'
+            '         a == "--kv-type-v";\n'
+            '}\n',
+        )
+    )
+    assert len(errs) == 1 and "src/core/engine_options.cpp" in errs[0] and "exceeds limit (6)" in errs[0], errs
 
 
 if SELF_TEST:

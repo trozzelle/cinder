@@ -11,6 +11,7 @@
 #include "text/tool_call.h"
 
 #include <cstddef>
+#include <initializer_list>
 #include <string>
 #include <string_view>
 #include <utility>
