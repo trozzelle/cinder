@@ -69,8 +69,9 @@ struct TempFile {
 constexpr int32_t kSeq5[5] = {3, 17, 41, 89, 136};
 
 bool run_causal_logits(std::unique_ptr<ComputeBackend> be, const ModelStore &store,
-                       const ModelConfig &cfg, uint32_t moe_cache_slots, const LoraAdapter *lora,
-                       std::vector<float> &out_logits, std::string &err)
+                       const ModelConfig &cfg, uint32_t moe_cache_slots, MoeColdTier cold_tier,
+                       const LoraAdapter *lora, std::vector<float> &out_logits, std::string &err,
+                       MoeCacheStats *out_cache_stats = nullptr)
 {
 	if (!be) {
 		err = "null backend";
@@ -78,6 +79,7 @@ bool run_causal_logits(std::unique_ptr<ComputeBackend> be, const ModelStore &sto
 	}
 	ExpertSlice slice{};
 	slice.cache_slots = moe_cache_slots;
+	slice.cold_tier = cold_tier;
 	const int lrc = be->load_model(store, cfg, 0u, cfg.n_layers, true, true, slice);
 	if (lrc != 0) {
 		err = "load_model rc=" + std::to_string(lrc);
@@ -120,6 +122,10 @@ bool run_causal_logits(std::unique_ptr<ComputeBackend> be, const ModelStore &sto
 	if (be->final_norm_and_lm_head(5u, true, out_logits.data()) != 0) {
 		err = "final_norm_and_lm_head failed";
 		return false;
+	}
+	if (out_cache_stats) {
+		const MoeCacheCapability *mc = be->moe_cache_capability();
+		*out_cache_stats = mc ? mc->moe_cache_stats() : MoeCacheStats{};
 	}
 	return true;
 }
@@ -166,29 +172,33 @@ void test_archetype1_all_formats()
 		uint32_t ssm_val_heads;
 		bool with_mhc;
 		uint32_t cache_slots;
+		MoeColdTier cold_tier;
 	};
 	const Case cases[] = {
 		{SynthQuantVariant::GgmlQ8_0, SynthQuantVariant::GgmlQ8_0,
-	         SynthQuantVariant::GgmlQ8_0, 24u, true, 0u},
+	         SynthQuantVariant::GgmlQ8_0, 24u, true, 0u, MoeColdTier::Auto},
 		{SynthQuantVariant::MlxAffine4, SynthQuantVariant::MlxAffine4,
-	         SynthQuantVariant::MlxAffine4, 24u, true, 0u},
+	         SynthQuantVariant::MlxAffine4, 24u, true, 0u, MoeColdTier::Auto},
 		{SynthQuantVariant::Fp8Tiled128, SynthQuantVariant::Fp8Tiled128,
-	         SynthQuantVariant::Fp8OutputVec, 24u, true, 0u},
+	         SynthQuantVariant::Fp8OutputVec, 24u, true, 0u, MoeColdTier::Auto},
 		{SynthQuantVariant::Exl3Mcg, SynthQuantVariant::Exl3Mcg, SynthQuantVariant::GgmlF32,
-	         24u, true, 0u},
+	         24u, true, 0u, MoeColdTier::Auto},
 		{SynthQuantVariant::Fp4Nvfp4, SynthQuantVariant::Fp4Nvfp4,
-	         SynthQuantVariant::Fp4Nvfp4, 24u, true, 0u},
+	         SynthQuantVariant::Fp4Nvfp4, 24u, true, 0u, MoeColdTier::Auto},
 		{SynthQuantVariant::AwqGemm, SynthQuantVariant::AwqGemm, SynthQuantVariant::GgmlF32,
-	         24u, true, 0u},
+	         24u, true, 0u, MoeColdTier::Auto},
 		{SynthQuantVariant::GptqGidx, SynthQuantVariant::GptqGidx,
-	         SynthQuantVariant::GgmlF32, 24u, true, 0u},
+	         SynthQuantVariant::GgmlF32, 24u, true, 0u, MoeColdTier::Auto},
 		{SynthQuantVariant::FitqInt8Row, SynthQuantVariant::FitqPacked,
-	         SynthQuantVariant::FitqInt8Row, 24u, true, 0u},
+	         SynthQuantVariant::FitqInt8Row, 24u, true, 0u, MoeColdTier::Auto},
 		{SynthQuantVariant::FitqPackedRotOut64, SynthQuantVariant::FitqMixedExperts,
-	         SynthQuantVariant::FitqInt8Row, 32u, true, 0u},
-		/* Cold CPU MoE cache (cache_slots=2) on Qwen35Moe with FitqMixedExperts! */
+	         SynthQuantVariant::FitqInt8Row, 32u, true, 0u, MoeColdTier::Auto},
+		/* Cold-CPU MoE cache (cache_slots=2, MoeColdTier::Cpu) on Qwen35Moe FitqMixedExperts */
 		{SynthQuantVariant::FitqPackedRotOut64, SynthQuantVariant::FitqMixedExperts,
-	         SynthQuantVariant::FitqInt8Row, 32u, false, 2u},
+	         SynthQuantVariant::FitqInt8Row, 32u, false, 2u, MoeColdTier::Cpu},
+		/* GPU-stream MoE cache (cache_slots=2, MoeColdTier::GpuStream) on Qwen35Moe */
+		{SynthQuantVariant::FitqPackedRotOut64, SynthQuantVariant::FitqMixedExperts,
+	         SynthQuantVariant::FitqInt8Row, 32u, false, 2u, MoeColdTier::GpuStream},
 	};
 
 	std::set<WeightFormat> covered;
@@ -205,16 +215,25 @@ void test_archetype1_all_formats()
 			auto store = build_archetype1_hybrid_moe(opts);
 
 			std::vector<float> mtl_logits, cpu_logits;
+			MoeCacheStats mtl_cache_stats{};
 			std::string err;
 			const std::string tag = std::string("metal/arch1/") +
 			                        synth_variant_name(c.var) + "/" +
 			                        synth_variant_name(c.moe_var);
 			CHECK(run_causal_logits(create_metal_backend(nullptr), *store,
-			                        store->config(), c.cache_slots, nullptr, mtl_logits,
-			                        err),
+			                        store->config(), c.cache_slots, c.cold_tier,
+			                        nullptr, mtl_logits, err, &mtl_cache_stats),
 			      tag + " metal: " + err);
-			CHECK(run_causal_logits(create_cpu_backend(), *store, store->config(),
-			                        c.cache_slots, nullptr, cpu_logits, err),
+			if (c.cache_slots > 0u && c.cold_tier == MoeColdTier::Cpu) {
+				CHECK(mtl_cache_stats.enabled &&
+				              mtl_cache_stats.cpu_cold_evals > 0u,
+				      tag + " expected cpu_cold_evals > 0");
+			} else if (c.cache_slots > 0u && c.cold_tier == MoeColdTier::GpuStream) {
+				CHECK(mtl_cache_stats.enabled && mtl_cache_stats.stream_bytes > 0u,
+				      tag + " expected stream_bytes > 0");
+			}
+			CHECK(run_causal_logits(create_cpu_backend(), *store, store->config(), 0u,
+			                        MoeColdTier::Auto, nullptr, cpu_logits, err),
 			      tag + " cpu: " + err);
 			CHECK(all_finite(mtl_logits) && all_finite(cpu_logits), tag + " finite");
 			const float mad = max_abs_diff(mtl_logits, cpu_logits);
@@ -247,8 +266,8 @@ void test_archetype1_lora_4_quadrants()
 				std::vector<float> base_logits;
 				std::string err;
 				CHECK(run_causal_logits(create_metal_backend(nullptr), *store,
-				                        store->config(), 0u, nullptr, base_logits,
-				                        err),
+				                        store->config(), 0u, MoeColdTier::Auto,
+				                        nullptr, base_logits, err),
 				      "metal base: " + err);
 
 				for (bool fused_lora : {false, true}) {
@@ -262,12 +281,13 @@ void test_archetype1_lora_4_quadrants()
 						"/base_" + (fused_base ? "fused" : "split") +
 						"/lora_" + (fused_lora ? "fused" : "split");
 					CHECK(run_causal_logits(create_metal_backend(nullptr),
-					                        *store, store->config(), 0u, &ad,
-					                        mtl_logits, err),
+					                        *store, store->config(), 0u,
+					                        MoeColdTier::Auto, &ad, mtl_logits,
+					                        err),
 					      tag + " metal: " + err);
-					CHECK(run_causal_logits(create_cpu_backend(), *store,
-					                        store->config(), 0u, &ad,
-					                        cpu_logits, err),
+					CHECK(run_causal_logits(
+						      create_cpu_backend(), *store, store->config(),
+						      0u, MoeColdTier::Auto, &ad, cpu_logits, err),
 					      tag + " cpu: " + err);
 					CHECK(all_finite(mtl_logits) && all_finite(cpu_logits),
 					      tag + " finite");
@@ -309,12 +329,12 @@ void test_archetype2_and_negative_admission()
 				                        synth_variant_name(v) +
 				                        (ple_3d ? "/ple3d" : "/ple2d");
 				CHECK(run_causal_logits(create_metal_backend(nullptr), *store,
-				                        store->config(), 0u, nullptr, mtl_logits,
-				                        err),
+				                        store->config(), 0u, MoeColdTier::Auto,
+				                        nullptr, mtl_logits, err),
 				      tag + " metal: " + err);
 				CHECK(run_causal_logits(create_cpu_backend(), *store,
-				                        store->config(), 0u, nullptr, cpu_logits,
-				                        err),
+				                        store->config(), 0u, MoeColdTier::Auto,
+				                        nullptr, cpu_logits, err),
 				      tag + " cpu: " + err);
 				CHECK(all_finite(mtl_logits) && all_finite(cpu_logits),
 				      tag + " finite");
