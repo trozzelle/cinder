@@ -1,7 +1,7 @@
 /*
  * Cinder CLI: src/cli/device_pool/device_pool_drafter_inspect.cpp
  *
- * LoRA, multimodal projector, speculative drafter, and recurrent-state footprint helpers.
+ * LoRA, speculative drafter, and recurrent-state footprint helpers.
  */
 #include "cli/device_pool/internal/device_pool_internal.h"
 #include "cli/cinder_router_config.h"
@@ -282,20 +282,6 @@ int apply_loras_footprint(const std::vector<std::string> &loras, ModelFootprint 
 	}
 	fp.shared_trunk_bytes += total_lora_bytes;
 	fp.total_weight_bytes += total_lora_bytes;
-	return 0;
-}
-
-int apply_router_mmproj_footprint(const std::string &mmproj_path, ModelFootprint &fp,
-                                  std::string *err)
-{
-	if (mmproj_path.empty())
-		return 0;
-	uint64_t vision_bytes = 0u;
-	const int rc = inspect_mmproj_vision_bytes(mmproj_path, vision_bytes, err);
-	if (rc != 0)
-		return rc;
-	fp.shared_trunk_bytes += vision_bytes;
-	fp.total_weight_bytes += vision_bytes;
 	return 0;
 }
 

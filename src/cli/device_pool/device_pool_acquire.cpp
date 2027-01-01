@@ -61,7 +61,7 @@ int DevicePoolManager::inspect_footprint_locked(std::unique_lock<std::mutex> &lk
 		apply_router_state_format(m, fp);
 	const uint64_t base_weight_bytes = fp.total_weight_bytes;
 	if (rc == 0)
-		rc = apply_router_mmproj_footprint(mmproj, fp, &ierr);
+		rc = apply_mmproj_footprint(mmproj, fp, &ierr);
 	if (rc == 0 && !m.loras.empty())
 		rc = apply_loras_footprint(m.loras, fp, &ierr);
 	bool d2_sized = false;

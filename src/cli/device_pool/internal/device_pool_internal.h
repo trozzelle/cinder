@@ -110,8 +110,6 @@ RouterEffectiveExtraOverrides resolve_router_extra_overrides(const RouterModelCo
 
 int apply_loras_footprint(const std::vector<std::string> &loras, ModelFootprint &fp,
                           std::string *err);
-int apply_router_mmproj_footprint(const std::string &mmproj_path, ModelFootprint &fp,
-                                  std::string *err);
 int inspect_router_drafter(const RouterModelConfig &m, KvCacheType kv_k, KvCacheType kv_v,
                            bool require_on_disk, bool &out_sized, uint64_t &out_bytes,
                            uint64_t &out_kv_bytes, bool &out_kv_paged, std::string *err,

@@ -400,7 +400,7 @@ int DevicePoolManager::validate_pins(const RouterConfig &cfg, const HardwareProf
 		apply_router_state_format(*m, fp);
 		const uint64_t base_weight_bytes = fp.total_weight_bytes;
 		if (m->vision_gpu != "disabled") {
-			const int mrc = apply_router_mmproj_footprint(m->mmproj_path, fp, &ierr);
+			const int mrc = apply_mmproj_footprint(m->mmproj_path, fp, &ierr);
 			if (mrc != 0) {
 				return fail(mrc, "cannot inspect mmproj of pinned model '" + m->id +
 				                         "': " + ierr);
