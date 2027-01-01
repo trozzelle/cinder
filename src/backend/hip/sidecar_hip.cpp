@@ -10,7 +10,6 @@
 
 #include "backend/hip/sidecar_hip.h"
 
-#include "backend/common/backend.h"
 #include "backend/common/sidecar_host.h"
 #include "backend/hip/hip_runtime.h"
 #include "backend/hip/internal/sidecar_hip_internal.h"
@@ -32,7 +31,7 @@
 namespace cinder
 {
 
-using namespace hip_internal;
+using namespace sidecar_hip_detail;
 
 SidecarHipHost::SidecarHipHost(HipRuntime &rt, HipQuantRegistry &qreg,
                                HipSidecarTargetBridge bridge)

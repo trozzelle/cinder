@@ -10,7 +10,6 @@
 
 #include "backend/hip/quant/hip_quant_common.h"
 #include "core/model_config.h"
-#include "quant/quant_format.h"
 
 #include <cerrno>
 #include <cstdint>

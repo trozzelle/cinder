@@ -7,9 +7,9 @@
 #ifndef CINDER_BACKEND_HIP_QUANT_COMMON_H
 #define CINDER_BACKEND_HIP_QUANT_COMMON_H
 
+#include "backend/common/backend.h"
 #include "backend/hip/quant/hip_quant_ops.h"
-#include "core/model_config.h"
-#include "quant/quant_format.h"
+#include "core/engine_options.h"
 
 #include <cstdint>
 

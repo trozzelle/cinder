@@ -28,7 +28,7 @@
 namespace cinder
 {
 
-using namespace hip_internal;
+using namespace sidecar_hip_detail;
 
 void SidecarHipHost::d2_restart(uint64_t at)
 {

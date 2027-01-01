@@ -18,7 +18,7 @@
 namespace cinder
 {
 
-using namespace hip_internal;
+using namespace sidecar_hip_detail;
 
 int SidecarHipHost::resolve_core_kernels(const HipSidecarCoreKernels &bridge_kernels,
                                          std::string *err)

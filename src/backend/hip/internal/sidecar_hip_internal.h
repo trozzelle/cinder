@@ -13,7 +13,7 @@
 #include <cstdint>
 #include <string>
 
-namespace cinder::hip_internal
+namespace cinder::sidecar_hip_detail
 {
 
 constexpr hipError_t kHipSuccess = 0;
@@ -49,6 +49,6 @@ inline int set_err(std::string *err, int rc, const std::string &msg)
 	return rc;
 }
 
-} /* namespace cinder::hip_internal */
+} /* namespace cinder::sidecar_hip_detail */
 
 #endif /* CINDER_BACKEND_HIP_INTERNAL_SIDECAR_HIP_INTERNAL_H */

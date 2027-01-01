@@ -25,7 +25,7 @@
 namespace cinder
 {
 
-using namespace hip_internal;
+using namespace sidecar_hip_detail;
 
 int SidecarHipHost::e3_forward_steps(const TargetView &tv, void *emb_buf, void *hid_buf,
                                      uint32_t n_rows, uint32_t pos_base, uint32_t kv_start,

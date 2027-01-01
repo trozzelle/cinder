@@ -26,7 +26,7 @@
 namespace cinder
 {
 
-using namespace hip_internal;
+using namespace sidecar_hip_detail;
 
 int SidecarHipHost::resolve_eagle3_kernels(bool tap_capture_ready, std::string *err)
 {
@@ -302,15 +302,12 @@ int SidecarHipHost::build_eagle3(const TargetView &tv, const Eagle3ModelStore &s
 
 	for (uint32_t l = 0u; l < c.num_hidden_layers; l++) {
 		const Eagle3LayerWeights &lw = w.layers[l];
-		const uint32_t expected_in = (l == 0u) ? (2u * H) : H;
-		if (lw.attn_in_dim != expected_in && lw.attn_in_dim != H) {
+		const bool valid_in = (l == 0u) ? (lw.attn_in_dim == 2u * H || lw.attn_in_dim == H)
+		                                : (lw.attn_in_dim == H);
+		if (!valid_in) {
 			return set_err(err, -EINVAL,
-			               "EAGLE-3 layer " + std::to_string(l) +
-			                       " has unexpected attention input width");
-		}
-		if (lw.attn_in_dim == 2u * H && lw.hidden_norm_w.empty()) {
-			return set_err(err, -EINVAL,
-			               "EAGLE-3 layer 0 concat_norm requires hidden_norm.weight");
+			               "EAGLE-3 invalid self_attn input width on layer " +
+			                       std::to_string(l));
 		}
 	}
 
