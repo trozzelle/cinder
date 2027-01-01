@@ -321,14 +321,17 @@ void mlx_plan_rows(const WeightBundle &src, uint64_t K, uint64_t R, uint64_t row
 	out.status = SlicePlanStatus::HardError;
 	out.err_code = -EINVAL;
 
-	if (src.format != WeightFormat::MlxAffine || K == 0u || R == 0u || n_rows == 0u ||
-	    row_off > R || n_rows > R - row_off)
+	if (src.format != WeightFormat::MlxAffine || src.ggml_type != GgmlType::Unknown ||
+	    K == 0u || R == 0u || n_rows == 0u || row_off > R || n_rows > R - row_off)
 		return;
-	if (!mlx_bundle_geometry_valid(src, K, R, /*require_materialized=*/false))
+	WeightBundle meta = src;
+	meta.materialized = false;
+	for (uint32_t p = 0u; p < meta.n_planes && p < kMaxWeightPlanes; p++)
+		meta.planes[p].data = nullptr;
+	if (!mlx_bundle_geometry_valid(meta, K, R, /*require_materialized=*/false))
 		return;
 
-	WeightBundle dst = src;
-	dst.materialized = false;
+	WeightBundle dst = meta;
 	for (uint32_t p = 0u; p < 3u; p++) {
 		size_t byte_off = 0u, byte_len = 0u;
 		uint16_t row_phase = 0u;

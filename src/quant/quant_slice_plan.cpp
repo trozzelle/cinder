@@ -32,7 +32,12 @@ WeightSlicePlan plan_weight_rows(const WeightBundle &src, uint64_t K, uint64_t R
 		return plan;
 	}
 
-	ops->plan_rows(src, K, R, row_off, n_rows, plan);
+	WeightBundle meta = src;
+	meta.materialized = false;
+	for (uint32_t p = 0u; p < meta.n_planes && p < kMaxWeightPlanes; p++)
+		meta.planes[p].data = nullptr;
+
+	ops->plan_rows(meta, K, R, row_off, n_rows, plan);
 	if (plan.status == SlicePlanStatus::Ready) {
 		plan.err_code = 0;
 		plan.K = K;
@@ -96,24 +101,27 @@ SlicePlanStatus plan_nway_row_split(const WeightBundle &src, uint64_t K, uint64_
 int bind_weight_slice(const WeightBundle &src_materialized, const WeightSlicePlan &plan,
                       WeightBundle &out_bound)
 {
-	out_bound = WeightBundle{};
+	auto fail = [&](int rc) {
+		out_bound = WeightBundle{};
+		return rc;
+	};
 	if (plan.status != SlicePlanStatus::Ready)
-		return (plan.err_code != 0) ? plan.err_code : -EINVAL;
+		return fail((plan.err_code != 0) ? plan.err_code : -EINVAL);
 	if (!src_materialized.materialized || src_materialized.format != plan.out_meta.format ||
 	    plan.out_meta.n_planes == 0u || plan.out_meta.n_planes > kMaxWeightPlanes ||
 	    src_materialized.n_planes == 0u || src_materialized.n_planes > kMaxWeightPlanes)
-		return -EINVAL;
+		return fail(-EINVAL);
 
 	WeightBundle bound = plan.out_meta;
 	bound.materialized = true;
 	for (uint32_t p = 0u; p < bound.n_planes; p++) {
 		const PlaneSliceSpan &sp = plan.spans[p];
 		if (sp.src_plane >= src_materialized.n_planes)
-			return -EINVAL;
+			return fail(-EINVAL);
 		const WeightPlane &src_pl = src_materialized.planes[sp.src_plane];
 		if (!src_pl.data || sp.byte_off > src_pl.nbytes ||
 		    sp.byte_len > src_pl.nbytes - sp.byte_off)
-			return -EINVAL;
+			return fail(-EINVAL);
 		bound.planes[p].data = src_pl.data + sp.byte_off;
 		bound.planes[p].nbytes = sp.byte_len;
 		bound.planes[p].tile_row_phase = sp.tile_row_phase;

@@ -43,6 +43,12 @@ static_assert(kKnownWeightFormatCount == 7u,
 
 int g_fails = 0;
 
+WeightPlane mk_plane(const uint8_t *p, size_t nb, uint32_t rb, PlaneDtype dt, PlaneLayout lay,
+                     uint16_t tr = 1u, uint16_t tk = 1u)
+{
+	return WeightPlane{p, nb, rb, 0u, dt, lay, tr, tk, 0u};
+}
+
 #define CHECK(cond, msg)                                                                           \
 	do {                                                                                       \
 		if (!(cond)) {                                                                     \
@@ -178,24 +184,11 @@ void test_ggml_block(std::set<WeightFormat> &covered)
 	f32_s.format_flags = kGgmlFlagHasGlobalScale;
 	f32_s.n_planes = 2u;
 	f32_s.materialized = true;
-	f32_s.planes[0] = {reinterpret_cast<const uint8_t *>(w.data()),
-	                   w.size() * sizeof(float),
-	                   K * 4u,
-	                   0u,
-	                   PlaneDtype::RawBlock,
-	                   PlaneLayout::RowMajor,
-	                   1u,
-	                   1u,
-	                   0u};
-	f32_s.planes[1] = {reinterpret_cast<const uint8_t *>(&scale_val),
-	                   sizeof(float),
-	                   0u,
-	                   0u,
-	                   PlaneDtype::F32,
-	                   PlaneLayout::InputVec,
-	                   1u,
-	                   1u,
-	                   0u};
+	f32_s.planes[0] =
+		mk_plane(reinterpret_cast<const uint8_t *>(w.data()), w.size() * sizeof(float),
+	                 K * 4u, PlaneDtype::RawBlock, PlaneLayout::RowMajor);
+	f32_s.planes[1] = mk_plane(reinterpret_cast<const uint8_t *>(&scale_val), sizeof(float), 0u,
+	                           PlaneDtype::F32, PlaneLayout::InputVec);
 	verify_slice_parity(f32_s, K, R, 0u, R, "ggml_f32_scale_full");
 	verify_slice_parity(f32_s, K, R, 3u, 19u, "ggml_f32_scale_sub");
 	verify_nway_split(f32_s, K, R, 0u, {10u, 17u, 5u}, "ggml_f32_scale_3way");
@@ -214,15 +207,8 @@ void test_ggml_block(std::set<WeightFormat> &covered)
 	q8.ggml_type = GgmlType::Q8_0;
 	q8.n_planes = 1u;
 	q8.materialized = true;
-	q8.planes[0] = {q8_bytes.data(),
-	                q8_bytes.size(),
-	                static_cast<uint32_t>(ggml_row_nbytes(GgmlType::Q8_0, K)),
-	                0u,
-	                PlaneDtype::RawBlock,
-	                PlaneLayout::RowMajor,
-	                1u,
-	                1u,
-	                0u};
+	q8.planes[0] = mk_plane(q8_bytes.data(), q8_bytes.size(), static_cast<uint32_t>(q8_rb),
+	                        PlaneDtype::RawBlock, PlaneLayout::RowMajor);
 	verify_slice_parity(q8, K, R, 5u, 13u, "ggml_q8_sub");
 
 	/* Reject ndims != 2 and n_rows == 0 via slice_weight_rows (closed legacy GGML gap). */
@@ -308,6 +294,28 @@ void test_mlx_affine(std::set<WeightFormat> &covered)
 	TensorView dummy{};
 	CHECK(slice_weight_rows(bad3d, 0u, 8u, dummy) == -EINVAL,
 	      "mlx slice_weight_rows must reject ndims == 3");
+	/* Default materialized=true with null plane pointers must still plan Ready; bad ggml_type => HardError. */
+	WeightBundle meta_def = strip_ptrs(b);
+	meta_def.materialized = true;
+	CHECK(plan_weight_rows(meta_def, K, R, 4u, 12u).status == SlicePlanStatus::Ready,
+	      "mlx plan_rows accepts metadata bundle with default materialized=true");
+	meta_def.ggml_type = GgmlType::F32;
+	CHECK(plan_weight_rows(meta_def, K, R, 4u, 12u).status == SlicePlanStatus::HardError,
+	      "mlx plan_rows rejects non-Unknown ggml_type");
+	/* Non-GGUF TensorView with mismatched type or format must fail slice_weight_rows with -EINVAL. */
+	TensorView bad_tv{};
+	bad_tv.format = WeightFormat::MlxAffine;
+	bad_tv.type = GgmlType::F32;
+	bad_tv.ndims = 2u;
+	bad_tv.dims[0] = K;
+	bad_tv.dims[1] = R;
+	bad_tv.bundle = b;
+	CHECK(slice_weight_rows(bad_tv, 0u, 8u, dummy) == -EINVAL,
+	      "slice_weight_rows rejects TensorView/WeightBundle ggml_type mismatch");
+	bad_tv.type = GgmlType::Unknown;
+	bad_tv.format = WeightFormat::Fp8Block2D;
+	CHECK(slice_weight_rows(bad_tv, 0u, 8u, dummy) == -EINVAL,
+	      "slice_weight_rows rejects TensorView/WeightBundle format mismatch");
 }
 
 void test_fp8_block2d(std::set<WeightFormat> &covered)
@@ -745,15 +753,9 @@ void test_hard_negative_and_completeness(const std::set<WeightFormat> &covered)
 	ok_b.ggml_type = GgmlType::F32;
 	ok_b.n_planes = 1u;
 	ok_b.materialized = true;
-	ok_b.planes[0] = {reinterpret_cast<const uint8_t *>(dummy_f32.data()),
-	                  dummy_f32.size() * sizeof(float),
-	                  64u * 4u,
-	                  0u,
-	                  PlaneDtype::RawBlock,
-	                  PlaneLayout::RowMajor,
-	                  1u,
-	                  1u,
-	                  0u};
+	ok_b.planes[0] = mk_plane(reinterpret_cast<const uint8_t *>(dummy_f32.data()),
+	                          dummy_f32.size() * sizeof(float), 64u * 4u, PlaneDtype::RawBlock,
+	                          PlaneLayout::RowMajor);
 	CHECK(plan_weight_rows(ok_b, 0u, 16u, 0u, 8u).status == SlicePlanStatus::HardError,
 	      "K==0 => HardError");
 	CHECK(plan_weight_rows(ok_b, 64u, 0u, 0u, 8u).status == SlicePlanStatus::HardError,
@@ -769,6 +771,12 @@ void test_hard_negative_and_completeness(const std::set<WeightFormat> &covered)
 	      "bind_weight_slice must reject unmaterialized source");
 	CHECK(bind_weight_slice(ok_b, p_unk, out_b) == -ENOTSUP,
 	      "bind_weight_slice must reject non-Ready plan");
+	/* In-place aliasing (out_bound == src_materialized) must succeed without corrupting source. */
+	WeightBundle alias_b = ok_b;
+	CHECK(bind_weight_slice(alias_b, good_plan, alias_b) == 0 && alias_b.materialized &&
+	              alias_b.planes[0].data == ok_b.planes[0].data &&
+	              alias_b.planes[0].nbytes == 8u * 64u * 4u,
+	      "bind_weight_slice supports in-place out_bound aliasing src_materialized");
 }
 
 } /* namespace */

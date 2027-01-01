@@ -552,7 +552,8 @@ int slice_weight_rows(const TensorView &mat, uint64_t row_off, uint64_t n_rows, 
 	if (mat.ndims != 2u || mat.dims[0] == 0u || mat.dims[1] == 0u || n_rows == 0u)
 		return -EINVAL;
 	const WeightBundle src = weight_bundle_from_tensor_view(mat);
-	if (!src.materialized || src.n_planes == 0u)
+	if (!src.materialized || src.n_planes == 0u || src.format != mat.format ||
+	    src.ggml_type != mat.type)
 		return -EINVAL;
 	const WeightSlicePlan plan =
 		plan_weight_rows(src, mat.dims[0], mat.dims[1], row_off, n_rows);
