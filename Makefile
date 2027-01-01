@@ -7,6 +7,7 @@
 CMAKE ?= cmake
 CTEST ?= ctest
 CARGO ?= cargo
+NPM ?= npm
 NCPU ?= $(shell sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)
 
 MACOS_MIN_VERSION ?= $(or $(MACOSX_DEPLOYMENT_TARGET),15.0)
@@ -50,7 +51,7 @@ CMAKE_ASAN_ARGS := \
 	-DCINDER_BUILD_ID=$(CINDER_BUILD_ID) \
 	$(if $(_MACRDNA_PREFIX_ARG),-DMACRDNA_PREFIX=$(_MACRDNA_PREFIX_ARG))
 
-.PHONY: all cli engine serve tui test-tui engine-metallib engine-hsaco engine-cubin \
+.PHONY: all cli engine serve tui test-tui webui test-webui engine-metallib engine-hsaco engine-cubin \
 	check-hsaco-scratch test-asan test-asan-cpu test-asan-cpu-bins run-asan-cpu-tests \
 	test-asan-metal-bins test-cinder-install test-dock-agent exact-gate perf-gate \
 	fuzz fuzz-bins run-fuzz coverage \
@@ -93,6 +94,18 @@ tui:
 
 test-tui:
 	$(CARGO) test --locked --manifest-path tui/Cargo.toml
+
+webui:
+	$(NPM) --prefix web ci --no-audit --no-fund
+	$(NPM) --prefix web run build
+	rm -rf build/share/cinder/ui
+	mkdir -p build/share/cinder/ui
+	cp -R web/dist/. build/share/cinder/ui/
+
+test-webui: webui
+	$(NPM) --prefix web run typecheck
+	$(NPM) --prefix web run test
+	$(NPM) --prefix web run test:e2e
 
 # ---------------------------------------------------------------------------
 # Mechanical architecture & seam guards
