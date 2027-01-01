@@ -553,6 +553,24 @@ void test_cpu_lora_rejects_malformed_payloads()
 	err.clear();
 	CHECK(lc->load_lora_adapter(6u, make_adapter(4u, 4u * D, 4u * NH * HD, 1.0f), &err) == 0,
 	      "valid LoRA payload must succeed");
+	LoraAdapter oob = make_adapter(4u, 4u * D, 4u * NH * HD, 1.0f);
+	oob.tensors[0].key = {1, LoraTarget::AttnQ};
+	CHECK(lc->load_lora_adapter(7u, oob, &err) == -EINVAL, "OOB layer must fail -EINVAL");
+	LoraAdapter kvb = make_adapter(4u, 4u * D, 4u * NH * HD, 1.0f);
+	kvb.tensors[0].key = {0, LoraTarget::AttnKvB};
+	CHECK(lc->load_lora_adapter(8u, kvb, &err) == -ENOTSUP, "AttnKvB must fail -ENOTSUP");
+	ModelConfig cfg_inf = cfg;
+	cfg_inf.d_ff = 0u;
+	cfg_inf.has_attn_output_gate = true;
+	auto be2 = create_cpu_backend();
+	CHECK(be2->load_model(st, cfg_inf, 0u, 1u, true, true) == 0, "load inferred d_ff");
+	LoraAdapter ad_ff = make_adapter(4u, 4u * D, 4u * DFF, 1.0f);
+	ad_ff.tensors[0].key = {0, LoraTarget::FfnUp};
+	ad_ff.tensors[0].out_dim = DFF;
+	CHECK(be2->lora_capability()->load_lora_adapter(
+		      9u, make_adapter(4u, 4u * D, 4u * NH * HD, 1.0f), &err) == 0 &&
+	              be2->lora_capability()->load_lora_adapter(10u, ad_ff, &err) == 0,
+	      "LoRA reconciles layout q_dim and d_ff against loaded layer weights");
 	std::printf("[PASS] cpu_lora_rejects_malformed_payloads\n");
 }
 

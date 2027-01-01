@@ -32,13 +32,15 @@ int CpuRefBackend::load_lora_adapter(uint32_t adapter_id, const LoraAdapter &ada
 	loaded.targets.reserve(adapter.tensors.size());
 	std::vector<BoundLoraSlice> slices;
 	for (const LoraTensor &t : adapter.tensors) {
-		if (experts_only_)
-			continue;
+		const bool valid_layer_idx =
+			(t.key.layer_idx >= 0 &&
+		         static_cast<uint32_t>(t.key.layer_idx) < cfg_.n_layers);
 		if (t.key.target == LoraTarget::LmHead) {
-			if (!has_head_ || !has_lm_head_)
+			if (experts_only_ || !has_head_ || !has_lm_head_)
 				continue;
-		} else if (t.key.layer_idx >= 0 &&
-		           (static_cast<uint32_t>(t.key.layer_idx) < layer_start_ ||
+		} else if (t.key.target != LoraTarget::AttnKvB && valid_layer_idx &&
+		           (experts_only_ ||
+		            static_cast<uint32_t>(t.key.layer_idx) < layer_start_ ||
 		            static_cast<uint32_t>(t.key.layer_idx) >= layer_end_)) {
 			continue;
 		}
@@ -47,19 +49,49 @@ int CpuRefBackend::load_lora_adapter(uint32_t adapter_id, const LoraAdapter &ada
 		bool fused_gu = false;
 		bool fused_qkvz = false;
 		bool fused_ba = false;
-		if (t.key.layer_idx >= 0 &&
-		    static_cast<uint32_t>(t.key.layer_idx) >= layer_start_ &&
+		const CpuLayerWeights *lw_ptr = nullptr;
+		if (valid_layer_idx && static_cast<uint32_t>(t.key.layer_idx) >= layer_start_ &&
 		    static_cast<uint32_t>(t.key.layer_idx) < layer_end_) {
-			const CpuLayerWeights &lw =
-				layers_[static_cast<size_t>(t.key.layer_idx) - layer_start_];
-			fused_qkv = lw.attn_qkv_full.ndims >= 2u;
-			fused_gu = lw.ffn_gate_up.ndims >= 2u;
-			fused_qkvz = lw.has_fused_qkvz && lw.attn_qkvz.ndims >= 2u;
-			fused_ba = lw.has_fused_ba && lw.ssm_ba.ndims >= 2u;
+			lw_ptr = &layers_[static_cast<size_t>(t.key.layer_idx) - layer_start_];
+			fused_qkv = lw_ptr->attn_qkv_full.ndims >= 2u;
+			fused_gu = lw_ptr->ffn_gate_up.ndims >= 2u;
+			fused_qkvz = lw_ptr->has_fused_qkvz && lw_ptr->attn_qkvz.ndims >= 2u;
+			fused_ba = lw_ptr->has_fused_ba && lw_ptr->ssm_ba.ndims >= 2u;
 		}
 
-		const LayerProjectionLayout layout = make_layer_projection_layout(
+		LayerProjectionLayout layout = make_layer_projection_layout(
 			cfg_, t.key.layer_idx, fused_qkv, fused_gu, fused_qkvz, fused_ba);
+		if (lw_ptr) {
+			const uint32_t lid = static_cast<uint32_t>(t.key.layer_idx);
+			if (!layout.is_linear_attn &&
+			    cfg_.layer_kind(lid) == LayerKind::FullAttention &&
+			    lw_ptr->mla_q.ndims < 2u) {
+				if (fused_qkv &&
+				    lw_ptr->attn_qkv_full.dims[1] > 2ull * layout.kv_dim &&
+				    lw_ptr->attn_qkv_full.dims[1] - 2ull * layout.kv_dim <=
+				            UINT32_MAX) {
+					layout.q_dim = static_cast<uint32_t>(
+						lw_ptr->attn_qkv_full.dims[1] -
+						2ull * layout.kv_dim);
+				} else if (!fused_qkv && lw_ptr->attn_q.ndims >= 2u &&
+				           lw_ptr->attn_q.dims[1] <= UINT32_MAX) {
+					layout.q_dim =
+						static_cast<uint32_t>(lw_ptr->attn_q.dims[1]);
+				}
+			}
+			if (fused_gu && lw_ptr->ffn_gate_up.dims[1] >= 2u &&
+			    (lw_ptr->ffn_gate_up.dims[1] & 1u) == 0u &&
+			    lw_ptr->ffn_gate_up.dims[1] / 2u <= UINT32_MAX) {
+				layout.d_ff =
+					static_cast<uint32_t>(lw_ptr->ffn_gate_up.dims[1] / 2u);
+			} else if (!fused_gu && lw_ptr->ffn_up.ndims >= 2u &&
+			           lw_ptr->ffn_up.dims[1] <= UINT32_MAX) {
+				layout.d_ff = static_cast<uint32_t>(lw_ptr->ffn_up.dims[1]);
+			} else if (!fused_gu && lw_ptr->ffn_gate.ndims >= 2u &&
+			           lw_ptr->ffn_gate.dims[1] <= UINT32_MAX) {
+				layout.d_ff = static_cast<uint32_t>(lw_ptr->ffn_gate.dims[1]);
+			}
+		}
 		const int rrc = resolve_lora_bindings_for_tensor(t, layout, slices, err);
 		if (rrc != 0)
 			return rrc;
