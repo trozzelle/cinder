@@ -44,7 +44,8 @@ Cinder uses CMake + Ninja (`CMakeLists.txt`, `CMakePresets.json`, `cmake/*.cmake
 - **Zero-GPU layers (L0–L3, L3S, CLI):** `src/{base,core,quant,formats,text,fit}/`, `src/scope/store/`, `src/cli/` (`cinder_base`..`cinder_fit`, `cinder_scope_store`, `cinder_cli`) — zero Metal/HIP/CUDA/`macrdna` includes or linkage.
 - **GPU & vertical layers (L4–L8):** `src/backend/{common,cpu,metal,hip}/`, `src/modalities/{vision,audio,stt,tts,inkling2}/`, `src/runtime/`, `src/scope/`, `src/server/`, `apps/{cinder,cinder-infer,cinder-serve}/`, `kernels/{shared,metal,metal4,hip}/`, `tui/`.
 - **Scoped contributor guides:** [src/formats/AGENTS.md](src/formats/AGENTS.md), [src/backend/AGENTS.md](src/backend/AGENTS.md), [kernels/AGENTS.md](kernels/AGENTS.md), [tests/AGENTS.md](tests/AGENTS.md).
-- **Mechanical guards:** `make check-architecture` (DAG, zero-GPU isolation, `<= 800` LOC ceiling & `tools/loc_budget.json` ratchet), `make check-format-seams`, `make check-runtime-seams`, `make check-serving-seams`.
+- **Mechanical guards:** `make check-architecture` (DAG, zero-GPU isolation, `<= 800` LOC ceiling & monotonic `tools/loc_budget.json` ratchet), `make check-format-seams`, `make check-runtime-seams`, `make check-serving-seams`.
+- **Ongoing LOC ratcheting:** New files must stay `<= 800` LOC; remaining legacy entries in `tools/loc_budget.json` are burned down opportunistically as ongoing improvement (ceilings never increase; tighten or delete entries when shrinking/splitting touched files).
 
 ## Inference Engine Format Encapsulation Contract (`docs/adr/0002-weight-format-encapsulation-contract.md`)
 
@@ -56,7 +57,15 @@ When implementing a new weight format (e.g., EXL3, FP8, AWQ, GPTQ, ParoQuant) or
 4. **Multi-plane VRAM accounting:** Always use `TensorView::total_nbytes()` or `weight_plane_*_span()` (never raw `tv.nbytes`) across `src/runtime/scheduler/scheduler*.cpp`, `src/backend/metal/backend_metal.mm`, `src/backend/hip/backend_hip.cpp`, and `src/fit/`.
 5. **Compose shared container plumbing & keep loaders isolated:** Reuse `SafetensorsHfArchive` (`src/formats/safetensors_hf.{h,cpp}`) for new safetensors-backed formats and wire detection strictly in `open_model_store()` (`src/formats/model_store.cpp`); never couple `gguf.*`, `safetensors_hf.*`, or `*_safetensors.*` to other format loaders.
 6. **Modular per-format GPU kernels, shared primitives & device tables:** Put format kernels in `kernels/{metal,metal4,hip}/quant/` (`#include`d in the umbrella TU and listed in `CINDER_*_KERNEL_SRCS` in `cmake/CinderKernels.cmake`), never cross-include `quant_*` kernel files or duplicate shared primitives (or inline raw `__shfl*` in `quant_*.hip`), and keep format-owned shared LUTs/codebooks inside each handler's opaque `state`.
-7. **Mechanical guard:** Run `make check-format-seams` (also enforced automatically inside `make test-asan`). Read `docs/adr/0002-weight-format-encapsulation-contract.md` before editing format or backend upload code.
+7. **Mechanical guard:** Run `make check-format-seams` (also enforced automatically inside `make test-asan-cpu` and `make test-asan`). Read `docs/adr/0002-weight-format-encapsulation-contract.md` before editing format or backend upload code.
+
+## Runtime, Memory Geometry & Serving Seam Contracts (ADRs 0003–0005)
+
+Changes touching GPU runtimes, memory budgeting, HTTP serving, or engine options MUST preserve these accepted contracts (read each ADR before editing):
+
+1. **Shared Device Runtimes & Backend Seams (`docs/adr/0003-device-runtime-and-backend-seams.md`):** Route Metal bring-up through `src/backend/metal/metal_runtime.{h,mm}` and HIP/CUDA bring-up through `src/backend/hip/hip_runtime.{h,cpp}`; keep backend/modality composition free of per-op virtual dispatch; run `make check-runtime-seams`.
+2. **Single-Source State & Memory Geometry (`docs/adr/0004-single-source-state-and-memory-geometry.md`):** Keep zero-GPU state, KV/recurrent scratch, and partition geometry single-source in `src/fit/model_memory_geometry.{h,cpp}` and `src/fit/model_fit/`; run `make check-format-seams check-runtime-seams check-serving-seams`.
+3. **Shared HTTP/1.1 Transport & Option Schema (`docs/adr/0005-shared-http-transport-and-option-schema.md`):** Route RFC 9112 HTTP/1.1 parsing, framing, auth, CORS, and loopback guards through zero-GPU `src/base/http_transport/` (`HttpReplyContext`, zero `thread_local` reply/CORS globals), and keep canonical engine option flags/enums single-source in `src/core/engine_options/`; run `make check-serving-seams`.
 
 ## Git, Parallel Development & PR Review Strategy
 

@@ -78,7 +78,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.local/lint-tools
-          key: lint-tools-ubuntu24-v2-ruff0.15.14-clangformat22.1.8-actionlint1.7.12-lychee0.24.2
+          key: lint-tools-ubuntu24-v3-ruff0.17.8-clangformat22.1.8-actionlint1.7.12-lychee0.25.0
 
       - name: Install lint, format, and fuzz tools
         env:
@@ -106,7 +106,7 @@ jobs:
           fi
 
           if [[ ! -x "$LINT_BIN/ruff" ]] || ! "$LINT_BIN/ruff" --version >/dev/null 2>&1; then
-            pipx install --force ruff==0.15.14
+            pipx install --force ruff==0.17.8
           fi
           if [[ ! -x "$LINT_BIN/clang-format" ]] || [[ ! -x "$LINT_BIN/git-clang-format" ]] || ! "$LINT_BIN/clang-format" --version | grep -qF '22.1.8'; then
             pipx install --force clang-format==22.1.8
@@ -115,8 +115,8 @@ jobs:
             go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
           fi
           if [[ ! -x "$LINT_BIN/lychee" ]] || ! "$LINT_BIN/lychee" --version >/dev/null 2>&1; then
-            LYCHEE_VER="0.24.2"
-            LYCHEE_SHA256="1f4e0ef7f6554a6ed33dd7ac144fb2e1bbed98598e7af973042fc5cd43951c9a"
+            LYCHEE_VER="0.25.0"
+            LYCHEE_SHA256="740b9737c542a8fb3f78e1c56542b72963b510c7183c2af15730d6f050d6481f"
             LYCHEE_TGZ="$(mktemp "${TMPDIR:-/tmp}/lychee.XXXXXX.tar.gz")"
             curl -fsSL "https://github.com/lycheeverse/lychee/releases/download/lychee-v${LYCHEE_VER}/lychee-x86_64-unknown-linux-gnu.tar.gz" -o "$LYCHEE_TGZ"
             printf '%s  %s\n' "$LYCHEE_SHA256" "$LYCHEE_TGZ" | sha256sum -c -
@@ -298,9 +298,9 @@ jobs:
         if: steps.changes.outputs.code == 'true'
         run: ccache --zero-stats
 
-      - name: Check weight format encapsulation seams
+      - name: Check architecture & seam contracts (ADRs 0002–0006)
         if: steps.changes.outputs.code == 'true'
-        run: make check-format-seams
+        run: make check-architecture check-format-seams check-runtime-seams check-serving-seams
 
       - name: Cache Cargo registry and cinder-tui target
         if: steps.changes.outputs.code == 'true'

@@ -69,7 +69,7 @@ impl Theme {
         b
     }
 
-    fn bar_set(&self) -> bar::Set {
+    fn bar_set(&self) -> bar::Set<'static> {
         if self.ascii {
             ASCII_BAR_SET
         } else {

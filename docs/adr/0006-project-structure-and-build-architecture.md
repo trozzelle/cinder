@@ -44,6 +44,7 @@ Splitting `backend_{hip,metal,cpu}`, `scheduler_exec`, and `server` MUST use pri
 ### 5. Per-File LOC Ceiling & Monotonic Legacy Ratchet
 - Every new source, header, kernel, or test file under `include/`, `src/`, `kernels/`, `apps/`, and `tests/` MUST remain `<= 800` LOC.
 - Legacy files exceeding `800` LOC are tracked in `tools/loc_budget.json`. Recorded ceilings may only decrease; increasing a budgeted file above its ceiling fails CI.
+- **Ongoing improvement discipline:** With the initial layered migration and major monolith decomposition complete, remaining entries in `tools/loc_budget.json` are burned down opportunistically as an ongoing improvement rather than blocking feature work. When modifying a budgeted file, tighten its ceiling (or remove the entry once split `<= 800` LOC) so `python3 tools/check_architecture.py --check-budget-tight` stays clean.
 - Re-introducing a legacy top-level `engine/` directory fails CI.
 
 ### 6. CMake + Ninja Build System with Thin `Makefile` Shim
