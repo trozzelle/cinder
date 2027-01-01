@@ -359,17 +359,19 @@ int Inkling2HipBackend::upload_model(const Inkling2Weights &w)
 	}
 
 	if (has_embed_) {
-		const WeightBundle emb_wb = weight_bundle_from_tensor_view(w.token_embd);
-		HipWeight emb_probe{};
-		emb_probe.format = emb_wb.format;
-		emb_probe.type = emb_wb.ggml_type;
-		emb_probe.n_planes = emb_wb.n_planes;
-		emb_probe.bits = emb_wb.bits;
-		emb_probe.group_size = emb_wb.group_size;
-		emb_probe.format_flags = emb_wb.format_flags;
-		emb_probe.format_meta[0] = emb_wb.format_meta[0];
-		emb_probe.format_meta[1] = emb_wb.format_meta[1];
-		if (!quant_registry_.supports_embed(emb_probe))
+		if (w.token_embd.ndims < 2u || w.token_embd.dims[0] == 0u ||
+		    w.token_embd.dims[1] == 0u ||
+		    w.token_embd.dims[0] > std::numeric_limits<uint32_t>::max() ||
+		    w.token_embd.dims[1] > std::numeric_limits<uint32_t>::max())
+			return -EINVAL;
+		WeightBundle emb_wb = weight_bundle_from_tensor_view(w.token_embd);
+		emb_wb.materialized = false;
+		const uint32_t emb_k = static_cast<uint32_t>(w.token_embd.dims[0]);
+		const uint32_t emb_r = static_cast<uint32_t>(w.token_embd.dims[1]);
+		const int vrc = quant_registry_.validate_bundle(emb_wb, emb_k, emb_r, false);
+		if (vrc != 0)
+			return vrc;
+		if (!quant_registry_.supports_embed_bundle(emb_wb, emb_k, emb_r))
 			return -ENOTSUP;
 	}
 

@@ -126,7 +126,10 @@ int HipBackend::upload_layer(const LayerWeightManifest &m, HipLayerWeights &lw)
 				const uint32_t kvd = cfg_.n_kv_heads * cfg_.head_dim;
 				const uint32_t rows[3] = {qd, kvd, kvd};
 				HipWeight *const outs[3] = {&lw.attn_q, &lw.attn_k, &lw.attn_v};
-				rc = upload_matrix_row_ranges(*m.full_attn.qkv, rows, 3u, outs);
+				WeightBundle qkv_wb{};
+				SlicePlanStatus qkv_status = SlicePlanStatus::HardError;
+				rc = upload_matrix_row_ranges_impl(*m.full_attn.qkv, rows, 3u, outs,
+				                                   &qkv_wb, &qkv_status);
 				if (rc == 0) {
 					if ((rc = upload_matrix_weight(*m.full_attn.output,
 					                               lw.attn_output)) != 0)
@@ -141,14 +144,19 @@ int HipBackend::upload_layer(const LayerWeightManifest &m, HipLayerWeights &lw)
 							     bias_outs)) != 0)
 							return rc;
 					}
-				} else if (rc == -ENOTSUP) {
+				} else if (qkv_status == SlicePlanStatus::Unsliceable) {
 					const uint64_t total_qkv =
 						static_cast<uint64_t>(qd) + 2ull * kvd;
 					if (m.full_attn.qkv->ndims < 2u ||
-					    m.full_attn.qkv->dims[1] != total_qkv)
+					    m.full_attn.qkv->dims[1] != total_qkv ||
+					    total_qkv > std::numeric_limits<uint32_t>::max())
 						return -EINVAL;
-					if ((rc = upload_matrix_weight(*m.full_attn.qkv,
-					                               lw.attn_qkv_full)) != 0 ||
+					if ((rc = upload_matrix_bundle(
+						     qkv_wb,
+						     static_cast<uint32_t>(
+							     m.full_attn.qkv->dims[0]),
+						     static_cast<uint32_t>(total_qkv),
+						     lw.attn_qkv_full)) != 0 ||
 					    (rc = upload_matrix_weight(*m.full_attn.output,
 					                               lw.attn_output)) != 0)
 						return rc;

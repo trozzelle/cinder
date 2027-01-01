@@ -170,6 +170,40 @@ bool HipQuantRegistry::supports_embed(const HipWeight &w) const
 	return true;
 }
 
+bool HipQuantRegistry::supports_embed_bundle(const WeightBundle &wb, uint32_t K, uint32_t R) const
+{
+	const auto *e = impl_->lookup(wb.format);
+	if (!e || !e->ops.launch_embed)
+		return false;
+	if (!e->ops.supports_embed)
+		return true;
+	if (wb.n_planes == 0u || wb.n_planes > kMaxWeightPlanes || K == 0u || R == 0u)
+		return false;
+	HipWeight probe{};
+	probe.format = wb.format;
+	probe.type = wb.ggml_type;
+	probe.n_planes = wb.n_planes;
+	probe.bits = wb.bits;
+	probe.group_size = wb.group_size;
+	probe.format_flags = wb.format_flags;
+	probe.format_meta[0] = wb.format_meta[0];
+	probe.format_meta[1] = wb.format_meta[1];
+	probe.K = K;
+	probe.R = R;
+	for (uint32_t p = 0u; p < wb.n_planes; p++) {
+		probe.bufs[p] =
+			reinterpret_cast<void *>(static_cast<uintptr_t>(0x1000u + p * 0x100u));
+		probe.plane_dtypes[p] = wb.planes[p].dtype;
+		probe.plane_layouts[p] = wb.planes[p].layout;
+		probe.row_bytes[p] = wb.planes[p].row_bytes;
+		probe.plane_bytes[p] = wb.planes[p].nbytes;
+		probe.tile_r[p] = wb.planes[p].tile_r;
+		probe.tile_k[p] = wb.planes[p].tile_k;
+		probe.tile_row_phase[p] = wb.planes[p].tile_row_phase;
+	}
+	return e->ops.supports_embed(e->state, probe);
+}
+
 bool HipQuantRegistry::supports_grouped_moe(WeightFormat fmt) const
 {
 	const auto *e = impl_->lookup(fmt);

@@ -196,8 +196,10 @@ void test_embed_admission(const std::string &mock_lib, const std::string &hsaco,
 		{
 			auto hip = create_hip_backend(mock_lib, hsaco);
 			CHECK(hip != nullptr);
+			const int base_allocs = get_state()->active_allocs;
 			CHECK(hip->load_model(ov, q3_cfg, 0u, q3_cfg.n_layers, true, false) ==
 			      -ENOTSUP);
+			CHECK(get_state()->active_allocs == base_allocs);
 		}
 		CHECK(get_state()->active_allocs == 0);
 	}

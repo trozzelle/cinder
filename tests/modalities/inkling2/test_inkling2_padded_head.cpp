@@ -560,6 +560,159 @@ void test_hip_padded_head_multi_token(const std::string &gguf_path, const std::s
 	std::printf("  [PASS] HIP padded lm_head (131 -> 256) on both head entry points\n");
 }
 
+class FitqEmbedStore final : public ModelStore
+{
+public:
+	FitqEmbedStore(std::unique_ptr<ModelStore> inner, bool use_int8row)
+	    : inner_(std::move(inner))
+	{
+		const TensorView *orig = inner_->find_tensor("token_embd.weight");
+		const uint32_t K = orig ? static_cast<uint32_t>(orig->dims[0]) : ink2_synth::kD;
+		const uint32_t R = orig ? static_cast<uint32_t>(orig->dims[1]) : kPaddedVocabPad;
+		emb_tv_.name = "token_embd.weight";
+		emb_tv_.format = WeightFormat::Fitq;
+		emb_tv_.type = GgmlType::Unknown;
+		emb_tv_.ndims = 2u;
+		emb_tv_.dims[0] = K;
+		emb_tv_.dims[1] = R;
+		emb_tv_.dims[2] = 1u;
+		emb_tv_.dims[3] = 1u;
+
+		WeightBundle &wb = emb_tv_.bundle;
+		wb.format = WeightFormat::Fitq;
+		wb.ggml_type = GgmlType::Unknown;
+		wb.n_planes = 2u;
+		wb.materialized = true;
+		p1_.assign(static_cast<size_t>(R) * 2u, 0u);
+		const uint16_t one_f16 = 0x3C00u;
+		for (uint32_t r = 0u; r < R; r++)
+			std::memcpy(p1_.data() + static_cast<size_t>(r) * 2u, &one_f16, 2u);
+		if (use_int8row) {
+			p0_.assign(static_cast<size_t>(R) * K, 128u);
+			wb.bits = 8u;
+			wb.format_flags = fitq_pack_flags(FitqKind::Int8Row, FitqCode::None, 0u, 0u,
+			                                  false, false);
+			wb.format_meta[0] = fitq_pack_meta0(0x3F800000u, 0u);
+			wb.planes[0] = {p0_.data(),
+			                p0_.size(),
+			                K,
+			                0u,
+			                PlaneDtype::U8,
+			                PlaneLayout::RowMajor,
+			                1u,
+			                1u,
+			                0u};
+		} else {
+			const FitqCodeSpec *t4 = fitq_code_spec(FitqCode::T4);
+			const uint32_t row_bytes = (K / kFitqTileDim) * t4->W * 4u;
+			p0_.assign(static_cast<size_t>(R / kFitqTileDim) * row_bytes, 0u);
+			wb.bits = 4u;
+			wb.format_flags = fitq_pack_flags(FitqKind::Packed, FitqCode::T4, 0u, 0u,
+			                                  false, false);
+			wb.format_meta[0] = fitq_pack_meta0(0x3D800000u, t4->W);
+			wb.planes[0] = {p0_.data(),   p0_.size(),      row_bytes,
+			                0u,           PlaneDtype::U32, PlaneLayout::Tiled2D,
+			                kFitqTileDim, kFitqTileDim,    0u};
+		}
+		wb.planes[1] = {
+			p1_.data(), p1_.size(), 2u, 0u, PlaneDtype::F16, PlaneLayout::OutputVec,
+			1u,         1u,         0u};
+		emb_tv_.data = p0_.data();
+		emb_tv_.nbytes = p0_.size();
+	}
+	bool is_open() const override
+	{
+		return inner_->is_open();
+	}
+	size_t file_size() const override
+	{
+		return inner_->file_size();
+	}
+	size_t shard_count() const override
+	{
+		return inner_->shard_count();
+	}
+	const TensorView *find_tensor(const std::string &name) const override
+	{
+		return (name == "token_embd.weight") ? &emb_tv_ : inner_->find_tensor(name);
+	}
+	void for_each_tensor(const std::function<void(const std::string &, const TensorView &)> &fn)
+		const override
+	{
+		inner_->for_each_tensor([&](const std::string &n, const TensorView &tv) {
+			fn(n, n == "token_embd.weight" ? emb_tv_ : tv);
+		});
+	}
+	int parse_model_config(ModelConfig &out, std::string *err) const override
+	{
+		return inner_->parse_model_config(out, err);
+	}
+	int materialize_tensor(const TensorView &tv, std::vector<uint8_t> &scratch,
+	                       const uint8_t **out_ptr, size_t *out_nbytes,
+	                       std::string *err) const override
+	{
+		if (tv.name == "token_embd.weight")
+			return -ENOTSUP;
+		return inner_->materialize_tensor(tv, scratch, out_ptr, out_nbytes, err);
+	}
+	int materialize_bundle(const TensorView &tv,
+	                       std::vector<std::vector<uint8_t>> &plane_scratch, WeightBundle &out,
+	                       std::string *err) const override
+	{
+		if (tv.name == "token_embd.weight") {
+			plane_scratch.clear();
+			out = emb_tv_.bundle;
+			return 0;
+		}
+		return inner_->materialize_bundle(tv, plane_scratch, out, err);
+	}
+
+private:
+	std::unique_ptr<ModelStore> inner_;
+	std::vector<uint8_t> p0_;
+	std::vector<uint8_t> p1_;
+	TensorView emb_tv_{};
+};
+
+void test_hip_fitq_embed_admission(const std::string &gguf_path, const std::string &mock_lib,
+                                   const std::string &hsaco_path)
+{
+	/* 1. Supported FitqKind::Int8Row token_embd must load cleanly (return 0). */
+	{
+		g_mock.reset_state();
+		std::unique_ptr<ModelStore> base;
+		std::string err;
+		CHECK_EQ(open_model_store(gguf_path, base, &err), 0);
+		ModelConfig cfg{};
+		CHECK_EQ(base->parse_model_config(cfg, &err), 0);
+		FitqEmbedStore store(std::move(base), /*use_int8row=*/true);
+		auto be = create_inkling2_hip_backend(mock_lib, hsaco_path);
+		CHECK(be != nullptr);
+		CHECK_EQ(be->load_model(store, cfg, 0u, cfg.n_layers, true, true), 0);
+		be.reset();
+		CHECK_EQ(st()->active_allocs, 0);
+	}
+	/* 2. Unsupported FitqKind::Packed token_embd must fail -ENOTSUP before prepare_format(). */
+	{
+		g_mock.reset_state();
+		std::unique_ptr<ModelStore> base;
+		std::string err;
+		CHECK_EQ(open_model_store(gguf_path, base, &err), 0);
+		ModelConfig cfg{};
+		CHECK_EQ(base->parse_model_config(cfg, &err), 0);
+		FitqEmbedStore store(std::move(base), /*use_int8row=*/false);
+		auto be = create_inkling2_hip_backend(mock_lib, hsaco_path);
+		CHECK(be != nullptr);
+		const int baseline_allocs = st()->active_allocs;
+		CHECK_EQ(be->load_model(store, cfg, 0u, cfg.n_layers, true, true), -ENOTSUP);
+		CHECK_EQ(st()->active_allocs, baseline_allocs);
+		be.reset();
+		CHECK_EQ(st()->active_allocs, 0);
+	}
+	std::printf("  [PASS] HIP Inkling2 Fitq embed admission (Int8Row OK, Packed -ENOTSUP "
+	            "zero-alloc)\n");
+}
+
 void test_hip_situ_admission_at_load(const std::string &gguf_path, const std::string &mock_lib,
                                      const std::string &hsaco_path)
 {
@@ -626,6 +779,7 @@ int main(int argc, char **argv)
 	test_cpu_expert_slice_error_propagates(gguf_file.path);
 	test_hip_padded_head_multi_token(gguf_file.path, argv[1], hsaco_file.path);
 	test_hip_situ_admission_at_load(gguf_file.path, argv[1], hsaco_file.path);
+	test_hip_fitq_embed_admission(gguf_file.path, argv[1], hsaco_file.path);
 
 	if (g_failures > 0) {
 		std::fprintf(stderr, "FAILED: %d check(s)\n", g_failures);

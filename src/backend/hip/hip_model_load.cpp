@@ -205,6 +205,28 @@ int HipBackend::load_model(const ModelStore &gguf, const ModelConfig &cfg, uint3
 	ple_table_shard_scratch_.clear();
 	ple_table_scale_ = 1.0f;
 
+	/* Gate embedding admission upfront before prepare_format() or any device uploads. */
+	if (manifest.has_embed && manifest.token_embd) {
+		const TensorView &emb_tv = *manifest.token_embd;
+		if (emb_tv.ndims < 2u || emb_tv.dims[0] == 0u || emb_tv.dims[1] == 0u ||
+		    emb_tv.dims[0] > std::numeric_limits<uint32_t>::max() ||
+		    emb_tv.dims[1] > std::numeric_limits<uint32_t>::max()) {
+			rc = -EINVAL;
+			goto fail;
+		}
+		WeightBundle emb_wb = weight_bundle_from_tensor_view(emb_tv);
+		emb_wb.materialized = false;
+		const uint32_t emb_k = static_cast<uint32_t>(emb_tv.dims[0]);
+		const uint32_t emb_r = static_cast<uint32_t>(emb_tv.dims[1]);
+		rc = quant_registry_.validate_bundle(emb_wb, emb_k, emb_r, false);
+		if (rc != 0)
+			goto fail;
+		if (!quant_registry_.supports_embed_bundle(emb_wb, emb_k, emb_r)) {
+			rc = -ENOTSUP;
+			goto fail;
+		}
+	}
+
 	if (manifest.has_ple_table) {
 		rc = load_ple_sharded_table_from_store(gguf, manifest, cfg_.ple_head_dim,
 		                                       ple_table_, ple_table_shard_scratch_);

@@ -405,6 +405,7 @@ public:
 	const HipQuantOps *find(WeightFormat fmt) const;
 	int validate_bundle(const WeightBundle &wb, uint32_t K, uint32_t R, bool is_expert) const;
 	bool supports_embed(const HipWeight &w) const;
+	bool supports_embed_bundle(const WeightBundle &wb, uint32_t K, uint32_t R) const;
 	bool supports_grouped_moe(WeightFormat fmt) const;
 	/* True when gate/up/down share one grouped-capable format and the format accepts this layer. */
 	bool supports_grouped_moe_layer(const HipExpertWeight &gate,
