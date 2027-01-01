@@ -1032,10 +1032,9 @@ public:
 		const Inkling2LayerWeights &lw = w_.layers[phys];
 		const size_t nd = static_cast<size_t>(n_tokens) * cfg_.d_model;
 		split_local_out_.assign(nd, 0.0f);
-		run_moe_routed_subset(lw, split_ffn_in_, n_tokens,
-				      split_exp_ids_, split_exp_weights_,
-				      exp_start_, exp_end_, split_local_out_);
-		return 0;
+		return run_moe_routed_subset(lw, split_ffn_in_, n_tokens, split_exp_ids_,
+		                             split_exp_weights_, exp_start_, exp_end_,
+		                             split_local_out_);
 	}
 
 	int run_layer_split_moe_finish(uint32_t visit,
@@ -1211,10 +1210,10 @@ public:
 		read_floats_wire(base + in_offset, x_in.data(), nd, wire_f32);
 
 		std::vector<float> partial_out(nd, 0.0f);
-		run_moe_routed_subset(w_.layers[phys], x_in, n_tokens,
-				      exp_ids, exp_weights,
-				      exp_start_, exp_end_, partial_out);
-
+		rc = run_moe_routed_subset(w_.layers[phys], x_in, n_tokens, exp_ids, exp_weights,
+		                           exp_start_, exp_end_, partial_out);
+		if (rc != 0)
+			return rc;
 		write_floats_wire(base + out_offset, partial_out.data(), nd, wire_f32);
 		return 0;
 	}
@@ -1699,19 +1698,18 @@ private:
 		}
 	}
 
-	int run_visit_range(Chunk &c,
-			    uint32_t v_start,
-			    uint32_t v_end,
-			    const scope::ScopePlan *plan = nullptr,
-			    scope::ScopeStepCapture *cap = nullptr)
+	int run_visit_range(Chunk &c, uint32_t v_start, uint32_t v_end,
+	                    const scope::ScopePlan *plan = nullptr,
+	                    scope::ScopeStepCapture *cap = nullptr)
 	{
 		for (uint32_t v = v_start; v < v_end; v++) {
 			std::vector<std::vector<float>> msgs;
 			bool has_msgs = false;
 			int rc = prepare_visit_boundary(c, v, msgs, has_msgs);
+			if (rc == 0)
+				rc = run_visit(c, v, has_msgs ? &msgs : nullptr, plan, cap);
 			if (rc != 0)
 				return rc;
-			run_visit(c, v, has_msgs ? &msgs : nullptr, plan, cap);
 		}
 		prune_dead_loop_state(c, v_end);
 		return 0;
@@ -1929,11 +1927,9 @@ private:
 		norm_rows(ffn_in_out, lw.ffn_norm);
 	}
 
-	void run_visit(Chunk &c,
-		       size_t v,
-		       const std::vector<std::vector<float>> *msgs,
-		       const scope::ScopePlan *plan = nullptr,
-		       scope::ScopeStepCapture *cap = nullptr)
+	int run_visit(Chunk &c, size_t v, const std::vector<std::vector<float>> *msgs,
+	              const scope::ScopePlan *plan = nullptr,
+	              scope::ScopeStepCapture *cap = nullptr)
 	{
 		const uint32_t layer = schedule_[v].layer;
 		const Inkling2LayerWeights &lw = w_.layers[layer];
@@ -1960,8 +1956,10 @@ private:
 			scope_record_routing(static_cast<uint32_t>(v), exp_ids, exp_weights, c.n - 1u, *plan, *cap);
 
 		std::vector<float> moe_out(nd, 0.0f);
-		run_moe_routed_subset(lw, ffn_in, c.n, exp_ids, exp_weights,
-				      exp_start_, exp_end_, moe_out);
+		if (int rc = run_moe_routed_subset(lw, ffn_in, c.n, exp_ids, exp_weights,
+		                                   exp_start_, exp_end_, moe_out);
+		    rc != 0)
+			return rc;
 
 		float *hist = st.conv.data() + (2u * static_cast<size_t>(kvd) + d) * P;
 		convolve(moe_out, d, lw.ffn_post_conv, nullptr, 0u, hist, c.n);
@@ -1983,6 +1981,7 @@ private:
 						     c.x.data() + t_off,
 						     *plan, *cap);
 		}
+		return 0;
 	}
 
 	void run_moe_router(const Inkling2LayerWeights &lw,
@@ -2022,17 +2021,13 @@ private:
 		}
 	}
 
-	void run_moe_routed_subset(const Inkling2LayerWeights &lw,
-				   const std::vector<float> &x,
-				   uint32_t n,
-				   const std::vector<int32_t> &exp_ids,
-				   const std::vector<float> &exp_weights,
-				   uint32_t exp_start,
-				   uint32_t exp_end,
-				   std::vector<float> &out)
+	int run_moe_routed_subset(const Inkling2LayerWeights &lw, const std::vector<float> &x,
+	                          uint32_t n, const std::vector<int32_t> &exp_ids,
+	                          const std::vector<float> &exp_weights, uint32_t exp_start,
+	                          uint32_t exp_end, std::vector<float> &out)
 	{
 		if (exp_start >= exp_end)
-			return;
+			return 0;
 		const uint32_t d    = cfg_.d_model;
 		const uint32_t E    = cfg_.n_experts;
 		const uint32_t topk = cfg_.n_experts_used;
@@ -2040,7 +2035,7 @@ private:
 		const Inkling2Params &ik = cfg_.inkling2;
 		const uint32_t e_hi = std::min(exp_end, E);
 		if (exp_start >= e_hi)
-			return;
+			return 0;
 
 		const uint32_t n_local = e_hi - exp_start;
 		std::vector<std::vector<std::pair<uint32_t, float>>> routed(n_local);
@@ -2068,9 +2063,11 @@ private:
 				std::copy_n(x.data() + static_cast<size_t>(toks[i].first) * d, d,
 					    xs.data() + static_cast<size_t>(i) * d);
 			TensorView wgu{}, wdn{};
-			if (slice_weight_expert_2d(lw.gate_up_exps, e, 0u, 2u * ff, wgu) != 0 ||
-			    slice_weight_expert_2d(lw.down_exps, e, 0u, d, wdn) != 0)
-				continue;
+			int rc = slice_weight_expert_2d(lw.gate_up_exps, e, 0u, 2u * ff, wgu);
+			if (rc == 0)
+				rc = slice_weight_expert_2d(lw.down_exps, e, 0u, d, wdn);
+			if (rc != 0)
+				return rc;
 			gu.resize(static_cast<size_t>(m) * 2u * ff);
 			matmul(wgu, xs.data(), m, d, 2u * ff, gu.data());
 			act.resize(static_cast<size_t>(m) * ff);
@@ -2098,6 +2095,7 @@ private:
 					dst[j] += wt * dn[static_cast<size_t>(i) * d + j];
 			}
 		}
+		return 0;
 	}
 
 	uint32_t scope_read_k() const

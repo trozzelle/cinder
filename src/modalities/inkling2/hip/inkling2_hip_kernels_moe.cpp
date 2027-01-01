@@ -65,6 +65,36 @@ int Inkling2HipBackend::embed_tokens(const int32_t *token_ids, uint32_t n_tokens
 	return 0;
 }
 
+int Inkling2HipBackend::copy_logits_d2h(uint32_t n_rows, uint32_t vocab, uint32_t stride,
+                                        float *logits_out, std::vector<float> &staged)
+{
+	const size_t logits_bytes = static_cast<size_t>(n_rows) * stride * sizeof(float);
+	if (stride == vocab) {
+		const int rc =
+			memcpy_async(logits_out, logits_buf_, logits_bytes, kHipMemcpyDeviceToHost);
+		if (rc != 0) {
+			(void)sync();
+			return rc;
+		}
+		return sync();
+	}
+	staged.resize(static_cast<size_t>(n_rows) * stride);
+	int rc = memcpy_async(staged.data(), logits_buf_, logits_bytes, kHipMemcpyDeviceToHost);
+	if (rc != 0) {
+		(void)sync();
+		return rc;
+	}
+	rc = sync();
+	if (rc != 0)
+		return rc;
+	const size_t row_bytes = static_cast<size_t>(vocab) * sizeof(float);
+	for (uint32_t row = 0u; row < n_rows; row++) {
+		std::memcpy(logits_out + static_cast<size_t>(row) * vocab,
+		            staged.data() + static_cast<size_t>(row) * stride, row_bytes);
+	}
+	return 0;
+}
+
 int Inkling2HipBackend::final_norm_and_lm_head(uint32_t n_tokens, bool last_token_only,
                                                float *logits_out)
 {
@@ -73,17 +103,22 @@ int Inkling2HipBackend::final_norm_and_lm_head(uint32_t n_tokens, bool last_toke
 	if (!has_head_ || experts_only_)
 		return -ENOTSUP;
 	if (!logits_out || n_tokens == 0u || n_tokens > n_hidden_ || n_tokens > depth_n_tokens_ ||
-	    final_blocks_ == 0u)
+	    final_blocks_ == 0u || !lm_head_.valid())
 		return -EINVAL;
 	const uint32_t first = last_token_only ? n_tokens - 1u : 0u;
 	const uint32_t n_out = last_token_only ? 1u : n_tokens;
-	const uint32_t vocab = cfg_.vocab_size; /* unpadded rows only */
+	const uint32_t vocab = cfg_.vocab_size;
+	const uint32_t stride = lm_head_.R;
+	if (vocab == 0u || stride < vocab ||
+	    static_cast<size_t>(n_out) >
+	            std::numeric_limits<size_t>::max() / stride / sizeof(float))
+		return -EINVAL;
 
 	int rc = run_depth_head(first, n_out);
 	if (rc != 0)
 		return rc;
 
-	const size_t logits_bytes = static_cast<size_t>(n_out) * vocab * sizeof(float);
+	const size_t logits_bytes = static_cast<size_t>(n_out) * stride * sizeof(float);
 	rc = ensure_logits(logits_bytes);
 	if (rc != 0)
 		return rc;
@@ -93,16 +128,12 @@ int Inkling2HipBackend::final_norm_and_lm_head(uint32_t n_tokens, bool last_toke
 		return rc;
 	const float cap = cfg_.inkling2.final_logit_softcap;
 	if (cap > 0.0f) {
-		rc = k_softcap(logits_buf_, static_cast<uint64_t>(n_out) * vocab, cap);
+		rc = k_softcap(logits_buf_, static_cast<uint64_t>(n_out) * stride, cap);
 		if (rc != 0)
 			return rc;
 	}
-	rc = memcpy_async(logits_out, logits_buf_, logits_bytes, kHipMemcpyDeviceToHost);
-	if (rc != 0) {
-		(void)sync();
-		return rc;
-	}
-	return sync();
+	std::vector<float> staged;
+	return copy_logits_d2h(n_out, vocab, stride, logits_out, staged);
 }
 
 /* Embedding rows: depth head and output norm of every token, before lm_head and the logit softcap. */
@@ -151,7 +182,8 @@ int Inkling2HipBackend::project_hidden_to_logits(const float *d_model_rows, uint
 		return -EINVAL;
 	const uint32_t d = cfg_.d_model;
 	const uint32_t vocab = cfg_.vocab_size;
-	if (d == 0u || vocab == 0u)
+	const uint32_t stride = lm_head_.R;
+	if (d == 0u || vocab == 0u || stride < vocab)
 		return -EINVAL;
 	if (s_.cap == 0u || !s_.o || !s_.f) {
 		const int rc = ensure_scratch(1u);
@@ -160,10 +192,14 @@ int Inkling2HipBackend::project_hidden_to_logits(const float *d_model_rows, uint
 	}
 	const uint32_t max_chunk = std::max<uint32_t>(1u, s_.cap);
 	const float cap = cfg_.inkling2.final_logit_softcap;
+	std::vector<float> staged;
 	for (uint32_t row0 = 0u; row0 < n_rows; row0 += max_chunk) {
 		const uint32_t chunk = std::min(max_chunk, n_rows - row0);
+		if (static_cast<size_t>(chunk) >
+		    std::numeric_limits<size_t>::max() / stride / sizeof(float))
+			return -EINVAL;
 		const size_t in_bytes = static_cast<size_t>(chunk) * d * sizeof(float);
-		const size_t logits_bytes = static_cast<size_t>(chunk) * vocab * sizeof(float);
+		const size_t logits_bytes = static_cast<size_t>(chunk) * stride * sizeof(float);
 		int rc = ensure_logits(logits_bytes);
 		if (rc != 0)
 			return rc;
@@ -185,19 +221,14 @@ int Inkling2HipBackend::project_hidden_to_logits(const float *d_model_rows, uint
 			return rc;
 		}
 		if (cap > 0.0f) {
-			rc = k_softcap(logits_buf_, static_cast<uint64_t>(chunk) * vocab, cap);
+			rc = k_softcap(logits_buf_, static_cast<uint64_t>(chunk) * stride, cap);
 			if (rc != 0) {
 				(void)sync();
 				return rc;
 			}
 		}
-		rc = memcpy_async(logits_out + static_cast<size_t>(row0) * vocab, logits_buf_,
-		                  logits_bytes, kHipMemcpyDeviceToHost);
-		if (rc != 0) {
-			(void)sync();
-			return rc;
-		}
-		rc = sync();
+		rc = copy_logits_d2h(chunk, vocab, stride,
+		                     logits_out + static_cast<size_t>(row0) * vocab, staged);
 		if (rc != 0)
 			return rc;
 	}

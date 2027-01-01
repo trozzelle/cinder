@@ -331,6 +331,12 @@ int Inkling2HipBackend::upload_layer(const Inkling2LayerWeights &src, HipInkLaye
 		rc = upload_experts(src.gate_up_exps, exp_start_, exp_end_, dst.gate_up);
 	if (rc == 0)
 		rc = upload_experts(src.down_exps, exp_start_, exp_end_, dst.down);
+	if (rc == 0 && exp_start_ < exp_end_) {
+		/* The registry must offer the SiTU gate/up kernel for this expert format. */
+		const HipQuantOps *ops = quant_registry_.find(dst.gate_up.format);
+		if (!ops || !ops->launch_moe_gate_up_situ)
+			return -ENOTSUP;
+	}
 	vec(src.gate_up_scale, dst.gate_up_scale);
 	vec(src.down_scale, dst.down_scale);
 	if (rc == 0) {
@@ -360,9 +366,6 @@ int Inkling2HipBackend::upload_model(const Inkling2Weights &w)
 			rc = upload_vec(w.output_norm, output_norm_);
 		if (rc == 0)
 			rc = upload_vec(w.output_res_query, output_res_query_);
-		if (rc == 0)
-			lm_head_.R =
-				cfg_.vocab_size; /* the padded vocabulary rows never produce logits */
 	}
 	if (rc != 0)
 		return rc;

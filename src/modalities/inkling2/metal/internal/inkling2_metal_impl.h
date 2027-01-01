@@ -406,8 +406,8 @@ private:
 	/* The kernel capacities every configuration must respect. */
 	static int check_kernel_limits(const ModelConfig &cfg);
 	int upload_vector(const std::vector<float> &v, id<MTLBuffer> &out);
-	/* Matrix [K = dims[0], dims[1] rows]; `rows` (when non-zero) limits the rows computed. */
-	int upload_matrix(const TensorView &tv, MetalWeight &out, uint32_t rows = 0u);
+	/* Matrix [K = dims[0], dims[1] rows]. */
+	int upload_matrix(const TensorView &tv, MetalWeight &out);
 	/* Expert slice [exp_start, exp_end) of a 3D tensor [K, R, n_experts]. */
 	int upload_experts(const TensorView &tv, MetalExpertWeight &out, uint32_t exp_start,
 	                   uint32_t exp_end);
