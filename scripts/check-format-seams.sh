@@ -297,8 +297,8 @@ def is_weight_format_allowed(relpath: str) -> bool:
 
 def check_loader_internal_header_isolation(root: pathlib.Path) -> list[str]:
     """Rule 4 incoming boundary check: block cross-module includes of
-    src/formats/{gguf,hf_config,fitq}/** and src/quant/internal/* headers from outside
-    their owning compilation units."""
+    src/formats/{gguf,hf_config,fitq,manifest,dflash2}/** and src/quant/internal/* headers
+    from outside their owning compilation units."""
     errs: list[str] = []
     source_exts = {".h", ".hpp", ".c", ".cc", ".cpp", ".m", ".mm"}
     dir_boundaries = (
@@ -310,6 +310,14 @@ def check_loader_internal_header_isolation(root: pathlib.Path) -> list[str]:
         (
             "src/formats/fitq/",
             ["formats/fitq/*", "fitq/internal/*", "fitq_store_internal.h"],
+        ),
+        (
+            "src/formats/manifest/",
+            ["formats/manifest/*", "manifest/internal/*", "manifest_internal.h"],
+        ),
+        (
+            "src/formats/dflash2/",
+            ["formats/dflash2/*", "dflash2/internal/*", "dflash2_internal.h"],
         ),
     )
     for top in ("src", "apps"):
@@ -328,7 +336,9 @@ def check_loader_internal_header_isolation(root: pathlib.Path) -> list[str]:
                 or (len(parts) == 3 and parts[:2] == ("src", "quant") and path.suffix == ".cpp")
             )
             if not is_quant_internal_owner:
-                forbidden.extend(["quant/internal/*", "quant_format_internal.h"])
+                forbidden.extend(
+                    ["quant/internal/*", "quant_format_internal.h", "ggml_dequant_internal.h"]
+                )
                 if len(parts) == 3 and parts[:2] == ("src", "quant") and path.suffix in (".h", ".hpp"):
                     forbidden.append("internal/*")
             if forbidden:
@@ -341,12 +351,14 @@ def check_loader_internal_header_isolation(root: pathlib.Path) -> list[str]:
 
 
 def check_loader_dir_isolation(root: pathlib.Path) -> list[str]:
-    """Rule 4 directory checks for split src/formats/{gguf,hf_config,fitq}/**."""
+    """Rule 4 directory checks for split src/formats/{gguf,hf_config,fitq,manifest,dflash2}/**."""
     errs: list[str] = []
     dir_rules = (
         ("src/formats/gguf", ["safetensors_hf.h", "*_safetensors.h", "fitq_store.h"]),
         ("src/formats/hf_config", ["gguf.h", "safetensors_hf.h", "*_safetensors.h", "fitq_store.h"]),
         ("src/formats/fitq", ["gguf.h", "safetensors_hf.h", "*_safetensors.h"]),
+        ("src/formats/manifest", ["gguf.h", "safetensors_hf.h", "*_safetensors.h", "fitq_store.h"]),
+        ("src/formats/dflash2", ["gguf.h", "*_safetensors.h", "fitq_store.h"]),
     )
     for rel_dir, forbidden in dir_rules:
         dpath = root / rel_dir
@@ -1035,7 +1047,8 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
         "src/backend/cpu/backend_cpu.cpp",
         "src/backend/metal/backend_metal.mm",
         "src/backend/hip/backend_hip.cpp",
-        "src/formats/model_weight_manifest.cpp",
+        "src/formats/manifest/model_weight_manifest.cpp",
+        "src/formats/manifest/manifest_layer.cpp",
         "src/runtime/scheduler/scheduler.cpp",
         "src/runtime/scheduler/scheduler_exec.cpp",
     )
@@ -1206,6 +1219,11 @@ def run_self_tests() -> None:
     assert not is_weight_format_allowed("src/formats/hf_config.h")
     assert not is_weight_format_allowed("src/formats/hf_config/model_config_parse_core.cpp")
     assert not is_weight_format_allowed("src/formats/hf_config/internal/hf_config_internal.h")
+    assert not is_weight_format_allowed("src/formats/manifest/model_weight_manifest.cpp")
+    assert not is_weight_format_allowed("src/formats/manifest/manifest_layer.cpp")
+    assert not is_weight_format_allowed("src/formats/dflash2/dflash2_store.cpp")
+    assert not is_weight_format_allowed("src/quant/ggml_dequant_superblocks.cpp")
+    assert not is_weight_format_allowed("src/quant/internal/ggml_dequant_internal.h")
     assert not is_weight_format_allowed("src/base/json.cpp")
     assert not is_weight_format_allowed("src/backend/metal/backend_metal.mm")
     assert not is_weight_format_allowed("src/backend/hip/backend_hip.cpp")
@@ -1393,7 +1411,7 @@ def run_self_tests() -> None:
     assert len(check_no_raw_hip_shuffles("quant_exl3.hip", "v = __shfl_sync(0xffffffffu, v, 0, 32);\n")) == 1
     assert len(check_no_raw_hip_shuffles("quant_exl3.hip", "v = __shfl_up(v, 1, 32);\nv = __shfl_up_sync(0xffffffffu, v, 1, 32);\n")) == 2
 
-    # 4b. Directory-level loader isolation under src/formats/{gguf,hf_config,fitq}/ (positive + negative).
+    # 4b. Directory-level loader isolation under src/formats/{gguf,hf_config,fitq,manifest,dflash2}/ (positive + negative).
     with tempfile.TemporaryDirectory() as td:
         root = pathlib.Path(td)
         good_dirs = {
@@ -1403,8 +1421,14 @@ def run_self_tests() -> None:
             "src/formats/hf_config/arch.cpp": '#include "formats/hf_config/internal/hf_config_internal.h"\n',
             "src/formats/fitq/internal/fitq_store_internal.h": '#include "formats/fitq_store.h"\n',
             "src/formats/fitq/fitq_header_verify.cpp": '#include "formats/fitq/internal/fitq_store_internal.h"\n',
+            "src/formats/manifest/internal/manifest_internal.h": '#include "formats/model_weight_manifest.h"\n',
+            "src/formats/manifest/model_weight_manifest.cpp": '#include "formats/manifest/internal/manifest_internal.h"\n',
+            "src/formats/dflash2/internal/dflash2_internal.h": '#include "formats/dflash2_model.h"\n',
+            "src/formats/dflash2/dflash2_store.cpp": '#include "formats/dflash2/internal/dflash2_internal.h"\n#include "formats/safetensors_hf.h"\n',
             "src/quant/internal/quant_format_internal.h": '#include "quant/quant_format.h"\n',
+            "src/quant/internal/ggml_dequant_internal.h": '#include "core/model_config.h"\n',
             "src/quant/quant_ggml.cpp": '#include "quant/internal/quant_format_internal.h"\n',
+            "src/quant/ggml_dequant_superblocks.cpp": '#include "quant/internal/ggml_dequant_internal.h"\n',
         }
         _write_tree(root, good_dirs)
         assert check_loader_dir_isolation(root) == []
@@ -1445,6 +1469,18 @@ def run_self_tests() -> None:
         assert len(errs) == 1 and "bad_fitq_hdr.h" in errs[0], errs
         bad_fitq_hdr.unlink()
 
+        bad_manifest = root / "src/formats/manifest/bad_manifest.cpp"
+        bad_manifest.write_text('#include "formats/gguf.h"\n#include "formats/safetensors_hf.h"\n', encoding="utf-8")
+        errs = check_loader_dir_isolation(root)
+        assert len(errs) == 2 and all("bad_manifest.cpp" in e for e in errs), errs
+        bad_manifest.unlink()
+
+        bad_dflash2 = root / "src/formats/dflash2/bad_dflash2.cpp"
+        bad_dflash2.write_text('#include "formats/gguf.h"\n#include "formats/exl3_safetensors.h"\n#include "formats/fitq_store.h"\n', encoding="utf-8")
+        errs = check_loader_dir_isolation(root)
+        assert len(errs) == 3 and all("bad_dflash2.cpp" in e for e in errs), errs
+        bad_dflash2.unlink()
+
         # Incoming internal-header boundary checks across src/ and apps/.
         for bad_rel, inc_line in (
             ("src/formats/hf_config/bad_in.cpp", '#include "formats/gguf/internal/gguf_internal.h"\n'),
@@ -1459,10 +1495,20 @@ def run_self_tests() -> None:
             ("src/formats/fitq_store.h", '#include "formats/fitq/internal/fitq_store_internal.h"\n'),
             ("src/formats/hf_config/bad_fitq_rel.cpp", '#include "../fitq/internal/other.h"\n'),
             ("apps/cinder/bad_fitq_app.cpp", '#include "formats/fitq/internal/fitq_store_internal.h"\n'),
+            ("src/formats/model_store.cpp", '#include "formats/manifest/internal/manifest_internal.h"\n'),
+            ("src/formats/model_weight_manifest.h", '#include "formats/manifest/internal/manifest_internal.h"\n'),
+            ("apps/cinder/bad_manifest_app.cpp", '#include "formats/manifest/internal/manifest_internal.h"\n'),
+            ("src/formats/model_store.cpp", '#include "formats/dflash2/internal/dflash2_internal.h"\n'),
+            ("src/formats/dflash2_model.h", '#include "formats/dflash2/internal/dflash2_internal.h"\n'),
+            ("apps/cinder/bad_dflash2_app.cpp", '#include "formats/dflash2/internal/dflash2_internal.h"\n'),
             ("src/quant/quant_format.h", '#include "quant/internal/quant_format_internal.h"\n'),
             ("src/quant/quant_format.h", '#include "internal/quant_format_internal.h"\n'),
             ("src/formats/model_store.cpp", '#include "quant/internal/quant_format_internal.h"\n'),
             ("apps/cinder/bad_quant_app.cpp", '#include "quant/internal/quant_format_internal.h"\n'),
+            ("src/quant/ggml_dequant.h", '#include "quant/internal/ggml_dequant_internal.h"\n'),
+            ("src/quant/ggml_dequant.h", '#include "internal/ggml_dequant_internal.h"\n'),
+            ("src/formats/model_store.cpp", '#include "quant/internal/ggml_dequant_internal.h"\n'),
+            ("apps/cinder/bad_dequant_app.cpp", '#include "quant/internal/ggml_dequant_internal.h"\n'),
         ):
             bad_path = root / bad_rel
             bad_path.parent.mkdir(parents=True, exist_ok=True)
