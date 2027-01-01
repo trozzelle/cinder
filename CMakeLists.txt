@@ -315,17 +315,20 @@ set_source_files_properties(src/server/routes/server_ollama.cpp PROPERTIES
 )
 target_link_libraries(cinder_server PUBLIC cinder_runtime cinder_scope)
 
+include(src/cli/bench/sources.cmake)
 include(src/cli/device_pool/sources.cmake)
+include(src/cli/models/sources.cmake)
 include(src/cli/router/sources.cmake)
+include(src/cli/router_config/sources.cmake)
 include(src/cli/scope/sources.cmake)
 
 add_library(cinder_cli STATIC
   src/cli/cinder_paths.cpp src/cli/cinder_daemon_check.cpp src/cli/cinder_doctor.cpp
-  src/cli/cinder_models.cpp src/cli/cinder_toml.cpp src/cli/cinder_router_config.cpp
+  ${CINDER_CLI_MODELS_SRCS} src/cli/cinder_toml.cpp ${CINDER_CLI_ROUTER_CONFIG_SRCS}
   ${CINDER_CLI_DEVICE_POOL_SRCS} ${CINDER_CLI_ROUTER_SRCS} src/cli/cinder_ollama_store.cpp
   src/cli/cinder_chat.cpp src/cli/cinder_transcribe.cpp src/cli/cinder_speak.cpp
   src/cli/cinder_service.cpp ${CINDER_CLI_SCOPE_SRCS} src/cli/cinder_power.cpp
-  src/cli/cinder_http_client.cpp src/cli/cinder_bench.cpp src/cli/cinder_launch.cpp
+  src/cli/cinder_http_client.cpp ${CINDER_CLI_BENCH_SRCS} src/cli/cinder_launch.cpp
   src/cli/cinder_merge.cpp src/cli/cinder_quantize_safetensors.cpp
   src/cli/cinder_quantize_gguf.cpp src/cli/cinder_quantize.cpp
   src/cli/cinder_calibrate.cpp src/cli/cinder_mcp_protocol.cpp src/cli/cinder_mcp.cpp
