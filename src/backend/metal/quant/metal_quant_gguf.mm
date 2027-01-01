@@ -202,8 +202,9 @@ bool ggml_supports_weight(const void *raw, const MetalWeight &w)
 	if (has_s) {
 		if (w.plane_dtypes[1] != PlaneDtype::F32 ||
 		    w.plane_layouts[1] != PlaneLayout::InputVec || w.row_bytes[1] != 0u ||
-		    w.tile_row_phase[1] != 0u || w.bufs[1] == nil || [w.bufs[1] length] < 4u ||
-		    (w.plane_bytes[1] != 0u &&w.plane_bytes[1] != 4u))
+		    w.tile_row_phase[1] != 0u || w.bufs[1] == nil ||
+		    static_cast<size_t>([w.bufs[1] length]) < 4u ||
+		    (w.plane_bytes[1] != 0u && w.plane_bytes[1] != 4u))
 			return false;
 	}
 	return true;
