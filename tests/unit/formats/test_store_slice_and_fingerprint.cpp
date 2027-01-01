@@ -118,6 +118,50 @@ void test_gguf_fingerprint_detects_later_expert_mutation()
 	CHECK(span1 == expected_span, "3D GGUF fingerprint span must cover all E experts");
 	CHECK(span2 == expected_span, "3D GGUF fingerprint span2 must cover all E experts");
 	CHECK(h1 != h2, "mutating expert E-1 must change GGUF store fingerprint");
+
+	/* Also verify 4D GGUF Conv2d tensors (both in_ch == 1 and in_ch > 1) hash all dims[3]. */
+	for (uint32_t in_ch : {1u, 2u}) {
+		const uint32_t kw = 4u, kh = 4u, out_ch = 3u;
+		const size_t total_elems = static_cast<size_t>(kw) * kh * in_ch * out_ch;
+		auto write_4d = [&](const std::filesystem::path &p, float tail_val) {
+			MiniGgufWriter w;
+			w.add_str("general.architecture", "qwen3");
+			w.add_u32("qwen3.block_count", 1u);
+			w.add_u32("qwen3.embedding_length", 32u);
+			w.add_u32("qwen3.attention.head_count", 2u);
+			w.add_u32("qwen3.attention.head_count_kv", 2u);
+			w.add_u32("qwen3.feed_forward_length", 32u);
+			std::vector<float> conv(total_elems, 0.25f);
+			conv.back() = tail_val;
+			w.add_f32_tensor("audio.conv2d.weight", {kw, kh, in_ch, out_ch}, conv);
+			CHECK(w.write(p.string()), "MiniGgufWriter 4D write failed");
+		};
+		const auto c1 = td.path / ("c4d_a_" + std::to_string(in_ch) + ".gguf");
+		const auto c2 = td.path / ("c4d_b_" + std::to_string(in_ch) + ".gguf");
+		write_4d(c1, 0.5f);
+		write_4d(c2, -9.25f);
+		std::unique_ptr<ModelStore> cs1, cs2;
+		CHECK(open_model_store(c1.string(), cs1, &err) == 0, err.c_str());
+		CHECK(open_model_store(c2.string(), cs2, &err) == 0, err.c_str());
+		size_t conv_span1 = 0u, conv_span2 = 0u;
+		auto fp4 = [&](const ModelStore &s, size_t &span_out) {
+			uint64_t acc = 14695981039346656037ull;
+			s.for_each_fingerprint_source(
+				[&](const std::string &name, const uint8_t *data, size_t nb) {
+					acc = fnv1a_bytes(data, nb, acc);
+					if (name == "audio.conv2d.weight")
+						span_out = nb;
+				});
+			return acc;
+		};
+		const uint64_t fh1 = fp4(*cs1, conv_span1);
+		const uint64_t fh2 = fp4(*cs2, conv_span2);
+		CHECK(conv_span1 == total_elems * sizeof(float),
+		      "4D GGUF fingerprint span must cover dims[2] * dims[3]");
+		CHECK(conv_span2 == total_elems * sizeof(float),
+		      "4D GGUF fingerprint span2 must cover dims[2] * dims[3]");
+		CHECK(fh1 != fh2, "mutating final 4D out_ch must change GGUF store fingerprint");
+	}
 	std::printf("[PASS] gguf_fingerprint_detects_later_expert_mutation (span=%zu)\n", span1);
 }
 
@@ -206,6 +250,10 @@ void test_recipe_stores_reject_presliced_materialize_bundle()
 			WeightBundle wb{};
 			CHECK(store->materialize_bundle(fake_sliced, psc, wb) == -EINVAL,
 			      "SafetensorsRecipeStore must reject pre-sliced view");
+			TensorView phase_sliced = *q;
+			phase_sliced.bundle.planes[1].tile_row_phase = 16u;
+			CHECK(store->materialize_bundle(phase_sliced, psc, wb) == -EINVAL,
+			      "SafetensorsRecipeStore must reject non-zero plane-1 tile_row_phase");
 			CHECK(store->materialize_bundle(*q, psc, wb) == 0,
 			      "SafetensorsRecipeStore must accept matching view");
 		}

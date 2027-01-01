@@ -422,15 +422,21 @@ void ModelStore::for_each_fingerprint_source(
 		if (materialize_bundle(tv, scratch, wb, nullptr) != 0 ||
 		    wb.n_planes == 0u || !wb.planes[0].data)
 			return;
-		const uint64_t rows   = (tv.ndims >= 2u) ? tv.dims[1] : 1u;
-		const bool     is_exp = (tv.ndims >= 3u && tv.dims[2] > 1u);
+		const uint64_t rows = (tv.ndims >= 2u) ? tv.dims[1] : 1u;
+		uint64_t outer_slices = (tv.ndims >= 3u) ? tv.dims[2] : 1u;
+		if (tv.ndims >= 4u) {
+			if (outer_slices != 0u &&
+			    tv.dims[3] > std::numeric_limits<uint64_t>::max() / outer_slices)
+				return;
+			outer_slices *= tv.dims[3];
+		}
 		size_t span_bytes = 0u;
-		if (is_exp) {
+		if (outer_slices > 1u) {
 			uint64_t exp_stride = 0u;
 			size_t byte_off = 0u, slice_len = 0u;
-			if (tv.dims[2] > std::numeric_limits<uint32_t>::max() ||
+			if (outer_slices > std::numeric_limits<uint32_t>::max() ||
 			    weight_plane_expert_slice_span(wb.planes[0], rows, 0u,
-			                                   static_cast<uint32_t>(tv.dims[2]),
+			                                   static_cast<uint32_t>(outer_slices),
 			                                   exp_stride, byte_off, slice_len) != 0 ||
 			    byte_off != 0u || slice_len == 0u)
 				return;
