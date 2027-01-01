@@ -13,6 +13,7 @@
 #include "backend/metal/quant/metal_quant_mlx.h"
 #include "backend/metal/quant/metal_quant_mlx_internal.h"
 #include "backend/metal/quant/metal_quant_ops.h"
+#include "core/engine_options.h"
 #include "core/model_config.h"
 #include "quant/quant_format.h"
 #include "shared/metal_params.h"

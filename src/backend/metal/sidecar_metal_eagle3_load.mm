@@ -30,7 +30,8 @@
 namespace cinder
 {
 
-void SidecarMetalHost::Impl::release_eagle3(metal_internal::MetalEagle3 &m, bool sync_target_queue)
+void SidecarMetalHost::Impl::release_eagle3(sidecar_metal_internal::MetalEagle3 &m,
+                                            bool sync_target_queue)
 {
 	(void)sync_own();
 	if (sync_target_queue && rt.queue() != nil && bridge.sync_target)
@@ -39,7 +40,7 @@ void SidecarMetalHost::Impl::release_eagle3(metal_internal::MetalEagle3 &m, bool
 	release_buf(m.fc_b);
 	release_buf(m.norm_w);
 	release_buf(m.d2t_dev);
-	for (metal_internal::MetalEagle3Layer &el : m.layers) {
+	for (sidecar_metal_internal::MetalEagle3Layer &el : m.layers) {
 		release_buf(el.input_ln_w);
 		release_buf(el.hidden_norm_w);
 		release_buf(el.post_ln_w);
@@ -71,7 +72,7 @@ void SidecarMetalHost::Impl::release_eagle3(metal_internal::MetalEagle3 &m, bool
 	};
 	for (id<MTLBuffer> *p : scratch_ptrs)
 		release_buf(*p);
-	m = metal_internal::MetalEagle3{};
+	m = sidecar_metal_internal::MetalEagle3{};
 	rt.flush_residency();
 }
 
@@ -94,9 +95,9 @@ int SidecarMetalHost::Impl::ensure_e3_kv_cap(uint32_t need_len)
 		return -ERANGE;
 
 	size_t new_bytes = 0u;
-	if (!metal_internal::checked_mul_bytes(static_cast<size_t>(new_cap),
-	                                       static_cast<size_t>(e3.kv_dim), sizeof(float),
-	                                       new_bytes)) {
+	if (!sidecar_metal_internal::checked_mul_bytes(static_cast<size_t>(new_cap),
+	                                               static_cast<size_t>(e3.kv_dim),
+	                                               sizeof(float), new_bytes)) {
 		return -EINVAL;
 	}
 	const uint64_t max_buf = rt.max_buffer_length();
@@ -126,9 +127,9 @@ int SidecarMetalHost::Impl::ensure_e3_kv_cap(uint32_t need_len)
 			return src;
 		}
 		size_t copy_bytes = 0u;
-		if (!metal_internal::checked_mul_bytes(static_cast<size_t>(e3.kv_len),
-		                                       static_cast<size_t>(e3.kv_dim),
-		                                       sizeof(float), copy_bytes)) {
+		if (!sidecar_metal_internal::checked_mul_bytes(static_cast<size_t>(e3.kv_len),
+		                                               static_cast<size_t>(e3.kv_dim),
+		                                               sizeof(float), copy_bytes)) {
 			free_tmp();
 			return -EINVAL;
 		}
@@ -154,7 +155,7 @@ int SidecarMetalHost::Impl::ensure_e3_draft_cap(uint32_t need_steps)
 	if (need_steps <= e3.draft_cap)
 		return 0;
 	uint32_t new_cap =
-		std::max<uint32_t>(metal_internal::kEagle3DefaultDraftSteps, e3.draft_cap);
+		std::max<uint32_t>(sidecar_metal_internal::kEagle3DefaultDraftSteps, e3.draft_cap);
 	while (new_cap < need_steps) {
 		if (new_cap > std::numeric_limits<uint32_t>::max() / 2u) {
 			new_cap = need_steps;
@@ -164,11 +165,11 @@ int SidecarMetalHost::Impl::ensure_e3_draft_cap(uint32_t need_steps)
 	}
 	size_t tok_bytes = 0u;
 	size_t lg_bytes = 0u;
-	if (!metal_internal::checked_mul_bytes(static_cast<size_t>(new_cap), 1u, sizeof(int32_t),
-	                                       tok_bytes) ||
-	    !metal_internal::checked_mul_bytes(static_cast<size_t>(new_cap),
-	                                       static_cast<size_t>(e3.DV), sizeof(float),
-	                                       lg_bytes)) {
+	if (!sidecar_metal_internal::checked_mul_bytes(static_cast<size_t>(new_cap), 1u,
+	                                               sizeof(int32_t), tok_bytes) ||
+	    !sidecar_metal_internal::checked_mul_bytes(static_cast<size_t>(new_cap),
+	                                               static_cast<size_t>(e3.DV), sizeof(float),
+	                                               lg_bytes)) {
 		return -EINVAL;
 	}
 	const uint64_t max_buf = rt.max_buffer_length();
@@ -192,7 +193,7 @@ int SidecarMetalHost::Impl::ensure_e3_draft_cap(uint32_t need_steps)
 
 int SidecarMetalHost::Impl::build_eagle3(const Eagle3ModelStore &store,
                                          const SidecarTargetBridge &tb,
-                                         metal_internal::MetalEagle3 &m, std::string *err)
+                                         sidecar_metal_internal::MetalEagle3 &m, std::string *err)
 {
 	const Eagle3Config &c = store.config();
 	const Eagle3Weights &w = store.weights();
@@ -212,7 +213,7 @@ int SidecarMetalHost::Impl::build_eagle3(const Eagle3ModelStore &store,
 	if (V == 0u || H == 0u || c.intermediate_size == 0u || c.num_hidden_layers == 0u ||
 	    c.num_attn_heads == 0u || c.num_kv_heads == 0u ||
 	    (c.num_attn_heads % c.num_kv_heads) != 0u || c.head_dim == 0u ||
-	    (c.head_dim & 1u) != 0u || c.head_dim > metal_internal::kEagle3MaxHeadDim ||
+	    (c.head_dim & 1u) != 0u || c.head_dim > sidecar_metal_internal::kEagle3MaxHeadDim ||
 	    n_taps == 0u || c.max_position_embeddings == 0u || !std::isfinite(c.rms_eps) ||
 	    c.rms_eps <= 0.0f || !std::isfinite(c.rope_theta) || c.rope_theta <= 0.0f) {
 		return fail(-EINVAL,
@@ -285,14 +286,15 @@ int SidecarMetalHost::Impl::build_eagle3(const Eagle3ModelStore &store,
 	const MetalWeight *target_head = static_cast<const MetalWeight *>(tb.lm_head_weight);
 	const bool own_embed = !w.embed_tokens_w.empty();
 	const bool own_head = !w.lm_head_w.empty();
-	if (!own_embed && !(same_width && metal_internal::valid_borrowed_embed(target_emb, H, V)))
+	if (!own_embed &&
+	    !(same_width && sidecar_metal_internal::valid_borrowed_embed(target_emb, H, V)))
 		return fail(-EINVAL, "EAGLE-3 checkpoint has no embed_tokens and no target "
 		                     "embedding of its width/vocab");
 	if (!own_head) {
 		if (DV != V)
 			return fail(-EINVAL, "EAGLE-3 compressed draft_vocab_size requires "
 			                     "its own lm_head.weight");
-		if (!(same_width && metal_internal::valid_borrowed_head(target_head, H, V)))
+		if (!(same_width && sidecar_metal_internal::valid_borrowed_head(target_head, H, V)))
 			return fail(-EINVAL, "EAGLE-3 checkpoint has no lm_head and no "
 			                     "target lm_head of its width");
 	}
@@ -329,7 +331,7 @@ int SidecarMetalHost::Impl::build_eagle3(const Eagle3ModelStore &store,
 	m.kv_len = 0u;
 	m.origin = 0u;
 	m.next_pos = 0u;
-	m.draft_cap = metal_internal::kEagle3DefaultDraftSteps;
+	m.draft_cap = sidecar_metal_internal::kEagle3DefaultDraftSteps;
 	m.has_seed_hidden = false;
 	m.own_embed = own_embed;
 	m.own_head = own_head;
@@ -355,9 +357,9 @@ int SidecarMetalHost::Impl::build_eagle3(const Eagle3ModelStore &store,
 		return fail(rc, "EAGLE-3: uploading fc / norm / d2t weights failed");
 
 	size_t kv_bytes = 0u;
-	if (!metal_internal::checked_mul_bytes(static_cast<size_t>(m.kv_cap),
-	                                       static_cast<size_t>(m.kv_dim), sizeof(float),
-	                                       kv_bytes)) {
+	if (!sidecar_metal_internal::checked_mul_bytes(static_cast<size_t>(m.kv_cap),
+	                                               static_cast<size_t>(m.kv_dim), sizeof(float),
+	                                               kv_bytes)) {
 		return fail(-EINVAL, "EAGLE-3 KV cache byte size overflows");
 	}
 	const uint64_t max_buf = rt.max_buffer_length();
@@ -367,7 +369,7 @@ int SidecarMetalHost::Impl::build_eagle3(const Eagle3ModelStore &store,
 	m.layers.resize(c.num_hidden_layers);
 	for (uint32_t l = 0u; l < c.num_hidden_layers && rc == 0; l++) {
 		const Eagle3LayerWeights &lw = w.layers[l];
-		metal_internal::MetalEagle3Layer &el = m.layers[l];
+		sidecar_metal_internal::MetalEagle3Layer &el = m.layers[l];
 		el.attn_in_dim = lw.attn_in_dim;
 		rc = upload_f32(lw.input_layernorm_w, H, el.input_ln_w);
 		if (rc == 0)
@@ -421,7 +423,7 @@ int SidecarMetalHost::Impl::build_eagle3(const Eagle3ModelStore &store,
 			return fail(rc, "EAGLE-3: uploading lm_head failed");
 	}
 
-	const size_t C = metal_internal::kEagle3IngestChunk;
+	const size_t C = sidecar_metal_internal::kEagle3IngestChunk;
 	const size_t fsz = sizeof(float);
 	struct Scratch {
 		id<MTLBuffer> *slot;
@@ -483,7 +485,7 @@ int SidecarMetalHost::Impl::load_eagle3_drafter(const std::string &dir, std::str
 	if (rc != 0)
 		return fail(rc, "EAGLE-3 checkpoint '" + dir + "': " + sub_err);
 
-	metal_internal::MetalEagle3 fresh;
+	sidecar_metal_internal::MetalEagle3 fresh;
 	rc = build_eagle3(store, tb, fresh, &sub_err);
 	if (rc != 0) {
 		release_eagle3(fresh);
@@ -491,7 +493,7 @@ int SidecarMetalHost::Impl::load_eagle3_drafter(const std::string &dir, std::str
 	}
 	release_eagle3(e3);
 	e3 = std::move(fresh);
-	fresh = metal_internal::MetalEagle3{};
+	fresh = sidecar_metal_internal::MetalEagle3{};
 	if (bridge.on_drafter_loaded)
 		bridge.on_drafter_loaded(e3.cfg.target_layer_ids);
 	else

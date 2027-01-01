@@ -13,6 +13,7 @@
 #include "backend/metal/metal_runtime.h"
 #include "backend/metal/quant/metal_quant_ops.h"
 #include "backend/metal/sidecar_metal.h"
+#include "core/engine_options.h"
 #include "core/model_config.h"
 #include "fit/head_screen.h"
 #include "formats/dflash2_model.h"
@@ -30,7 +31,7 @@
 namespace cinder
 {
 
-void SidecarMetalHost::Impl::release_dflash2(metal_internal::MetalDflash2 &m,
+void SidecarMetalHost::Impl::release_dflash2(sidecar_metal_internal::MetalDflash2 &m,
                                              bool sync_target_queue)
 {
 	(void)sync_own();
@@ -40,7 +41,7 @@ void SidecarMetalHost::Impl::release_dflash2(metal_internal::MetalDflash2 &m,
 	release_buf(m.fc_b);
 	release_buf(m.hidden_norm_w);
 	release_buf(m.norm_w);
-	for (metal_internal::MetalDflash2Layer &dl : m.layers) {
+	for (sidecar_metal_internal::MetalDflash2Layer &dl : m.layers) {
 		release_buf(dl.input_ln_w);
 		release_buf(dl.post_ln_w);
 		release_weight(dl.q_proj);
@@ -79,18 +80,18 @@ void SidecarMetalHost::Impl::release_dflash2(metal_internal::MetalDflash2 &m,
 	};
 	for (id<MTLBuffer> *p : scratch_ptrs)
 		release_buf(*p);
-	m = metal_internal::MetalDflash2{};
+	m = sidecar_metal_internal::MetalDflash2{};
 	rt.flush_residency();
 }
 
 int SidecarMetalHost::Impl::build_dflash2_head(const std::vector<float> &lm_head, uint32_t V,
-                                               uint32_t H, metal_internal::MetalDflash2 &m)
+                                               uint32_t H, sidecar_metal_internal::MetalDflash2 &m)
 {
 	const HeadScreenMode hs_mode = head_screen_mode();
 	const bool want_2b =
 		hs_mode != HeadScreenMode::Off && pso_head_screen_draft_2b != nil &&
 		(H % kHeadScreenGroupSize) == 0u &&
-		(hs_mode == HeadScreenMode::On || V >= metal_internal::kHeadScreenMinVocab);
+		(hs_mode == HeadScreenMode::On || V >= sidecar_metal_internal::kHeadScreenMinVocab);
 	if (want_2b) {
 		HeadScreenData hs;
 		if (build_head_screen_draft2b_f32(lm_head.data(), lm_head.size(), V, H, hs) == 0 &&
@@ -113,7 +114,7 @@ int SidecarMetalHost::Impl::build_dflash2_head(const std::vector<float> &lm_head
 
 int SidecarMetalHost::Impl::build_dflash2(const DFlash2ModelStore &store,
                                           const SidecarTargetBridge &tb,
-                                          metal_internal::MetalDflash2 &m, std::string *err)
+                                          sidecar_metal_internal::MetalDflash2 &m, std::string *err)
 {
 	const DFlash2Config &c = store.config();
 	const DFlash2Weights &w = store.weights();
@@ -132,9 +133,9 @@ int SidecarMetalHost::Impl::build_dflash2(const DFlash2ModelStore &store,
 	if (V == 0u || H == 0u || c.intermediate_size == 0u || c.num_hidden_layers == 0u ||
 	    c.num_attn_heads == 0u || c.num_kv_heads == 0u ||
 	    (c.num_attn_heads % c.num_kv_heads) != 0u || c.head_dim == 0u ||
-	    (c.head_dim & 1u) != 0u || c.head_dim > metal_internal::kDflash2MaxHeadDim ||
+	    (c.head_dim & 1u) != 0u || c.head_dim > sidecar_metal_internal::kDflash2MaxHeadDim ||
 	    c.sliding_window == 0u || c.block_size < 2u ||
-	    c.block_size > metal_internal::kDflash2MaxBlock || n_taps == 0u ||
+	    c.block_size > sidecar_metal_internal::kDflash2MaxBlock || n_taps == 0u ||
 	    c.mask_token_id < 0 || static_cast<uint32_t>(c.mask_token_id) >= V ||
 	    !std::isfinite(c.rms_eps) || c.rms_eps <= 0.0f || !std::isfinite(c.rope_theta) ||
 	    c.rope_theta <= 0.0f) {
@@ -142,16 +143,17 @@ int SidecarMetalHost::Impl::build_dflash2(const DFlash2ModelStore &store,
 		            "DFlash2 config is invalid or outside the Metal drafter limits");
 	}
 	if (static_cast<uint64_t>(c.sliding_window) + c.block_size >
-	    metal_internal::kDflash2MaxKeys) {
-		return fail(-ENOTSUP, "DFlash2 sliding_window + block_size exceeds the "
-		                      "Metal attention limit (" +
-		                              std::to_string(metal_internal::kDflash2MaxKeys) +
-		                              ")");
+	    sidecar_metal_internal::kDflash2MaxKeys) {
+		return fail(-ENOTSUP,
+		            "DFlash2 sliding_window + block_size exceeds the "
+		            "Metal attention limit (" +
+		                    std::to_string(sidecar_metal_internal::kDflash2MaxKeys) + ")");
 	}
-	const size_t attn_tg = metal_internal::align16(
+	const size_t attn_tg = sidecar_metal_internal::align16(
 		(static_cast<size_t>(c.sliding_window) + c.block_size) * sizeof(float));
 	const size_t fixed_tg =
-		static_cast<size_t>(metal_internal::kDflash2MaxHeadDim + 32u) * sizeof(float);
+		static_cast<size_t>(sidecar_metal_internal::kDflash2MaxHeadDim + 32u) *
+		sizeof(float);
 	const size_t dev_max_tg = static_cast<size_t>([rt.device() maxThreadgroupMemoryLength]);
 	if (dev_max_tg > 0u && attn_tg + fixed_tg > dev_max_tg) {
 		return fail(-ENOTSUP, "DFlash2 sliding_window + block_size exceeds device "
@@ -214,7 +216,7 @@ int SidecarMetalHost::Impl::build_dflash2(const DFlash2ModelStore &store,
 	if (w.has_selector) {
 		const size_t cb = w.selector.predecessor_codebook.size();
 		if (c.selector_rank == 0u || c.selector_top_k == 0u ||
-		    c.selector_top_k > metal_internal::kDflash2MaxTopK || cb == 0u ||
+		    c.selector_top_k > sidecar_metal_internal::kDflash2MaxTopK || cb == 0u ||
 		    cb != w.selector.successor_codebook.size() || (cb % c.selector_rank) != 0u ||
 		    w.selector.hidden_projection_w.size() !=
 		            static_cast<size_t>(c.selector_rank) * H)
@@ -231,10 +233,12 @@ int SidecarMetalHost::Impl::build_dflash2(const DFlash2ModelStore &store,
 	const MetalWeight *target_head = static_cast<const MetalWeight *>(tb.lm_head_weight);
 	const bool own_embed = !w.embed_tokens_w.empty();
 	const bool own_head = !w.lm_head_w.empty();
-	if (!own_embed && !(same_width && metal_internal::valid_borrowed_embed(target_emb, H, V)))
+	if (!own_embed &&
+	    !(same_width && sidecar_metal_internal::valid_borrowed_embed(target_emb, H, V)))
 		return fail(-EINVAL, "DFlash2 checkpoint has no embed_tokens and no target "
 		                     "embedding of its width/vocab");
-	if (!own_head && !(same_width && metal_internal::valid_borrowed_head(target_head, H, V)))
+	if (!own_head &&
+	    !(same_width && sidecar_metal_internal::valid_borrowed_head(target_head, H, V)))
 		return fail(-EINVAL, "DFlash2 checkpoint has no lm_head and no target "
 		                     "lm_head of its width");
 	if ((own_embed && w.embed_tokens_w.size() != static_cast<size_t>(V) * H) ||
@@ -278,7 +282,7 @@ int SidecarMetalHost::Impl::build_dflash2(const DFlash2ModelStore &store,
 	m.layers.resize(c.num_hidden_layers);
 	for (uint32_t l = 0u; l < c.num_hidden_layers && rc == 0; l++) {
 		const DFlash2LayerWeights &lw = w.layers[l];
-		metal_internal::MetalDflash2Layer &dl = m.layers[l];
+		sidecar_metal_internal::MetalDflash2Layer &dl = m.layers[l];
 		rc = upload_f32(lw.input_layernorm_w, H, dl.input_ln_w);
 		if (rc == 0)
 			rc = upload_f32(lw.post_attention_layernorm_w, H, dl.post_ln_w);
@@ -383,12 +387,14 @@ int SidecarMetalHost::Impl::build_dflash2(const DFlash2ModelStore &store,
 		{&m.topk_unary, nd * m.topk * fsz},
 		{&m.out_tok, B * sizeof(int32_t)},
 		{&m.tok_ids, B * sizeof(int32_t)},
-		{&m.ctx_raw, static_cast<size_t>(metal_internal::kDflash2IngestChunk) * H * fsz},
-		{&m.ctx_proj, static_cast<size_t>(metal_internal::kDflash2IngestChunk) * H * fsz},
+		{&m.ctx_raw,
+	         static_cast<size_t>(sidecar_metal_internal::kDflash2IngestChunk) * H * fsz},
+		{&m.ctx_proj,
+	         static_cast<size_t>(sidecar_metal_internal::kDflash2IngestChunk) * H * fsz},
 		{&m.ctx_k,
-	         static_cast<size_t>(metal_internal::kDflash2IngestChunk) * m.kv_dim * fsz},
+	         static_cast<size_t>(sidecar_metal_internal::kDflash2IngestChunk) * m.kv_dim * fsz},
 		{&m.ctx_v,
-	         static_cast<size_t>(metal_internal::kDflash2IngestChunk) * m.kv_dim * fsz},
+	         static_cast<size_t>(sidecar_metal_internal::kDflash2IngestChunk) * m.kv_dim * fsz},
 	};
 	for (const Scratch &s : scratch) {
 		*s.slot = alloc_shared_buf(s.bytes);
@@ -424,7 +430,7 @@ int SidecarMetalHost::Impl::load_dflash2_drafter(const std::string &dir, std::st
 	if (rc != 0)
 		return fail(rc, "DFlash2 checkpoint '" + dir + "': " + sub_err);
 
-	metal_internal::MetalDflash2 fresh;
+	sidecar_metal_internal::MetalDflash2 fresh;
 	rc = build_dflash2(store, tb, fresh, &sub_err);
 	if (rc != 0) {
 		release_dflash2(fresh);

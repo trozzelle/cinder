@@ -11,6 +11,7 @@
 
 #include "backend/metal/quant/metal_quant_helpers.h"
 #include "backend/metal/quant/metal_quant_ops.h"
+#include "core/engine_options.h"
 #include "core/model_config.h"
 
 #include <cstdint>

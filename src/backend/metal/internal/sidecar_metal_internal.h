@@ -17,6 +17,7 @@
 #include "backend/metal/metal_runtime.h"
 #include "backend/metal/quant/metal_quant_ops.h"
 #include "backend/metal/sidecar_metal.h"
+#include "core/engine_options.h"
 #include "core/model_config.h"
 #include "formats/dflash2_model.h"
 #include "formats/eagle3_model.h"
@@ -25,12 +26,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
-#include <utility>
 #include <vector>
 
 namespace cinder
 {
-namespace metal_internal
+namespace sidecar_metal_internal
 {
 
 inline constexpr uint32_t kDflash2MaxKeys = 8208u;
@@ -238,7 +238,7 @@ struct MetalEagle3 {
 	std::vector<float> host_logits_dv;
 };
 
-} /* namespace metal_internal */
+} /* namespace sidecar_metal_internal */
 
 struct SidecarMetalHost::Impl {
 	MetalRuntime &rt;
@@ -272,10 +272,10 @@ struct SidecarMetalHost::Impl {
 	id<MTLComputePipelineState> pso_e3_causal_gqa = nil;
 	id<MTLComputePipelineState> pso_e3_argmax_d2t = nil;
 
-	metal_internal::MetalDflash2 d2;
+	sidecar_metal_internal::MetalDflash2 d2;
 	uint64_t d2_ring_lo = 0u;
 	uint64_t d2_next_pos = 0u;
-	metal_internal::MetalEagle3 e3;
+	sidecar_metal_internal::MetalEagle3 e3;
 
 	Impl(MetalRuntime &rt_in, MetalQuantRegistry &qreg_in, MetalSidecarTargetBridge bridge_in);
 	~Impl();
@@ -326,7 +326,7 @@ struct SidecarMetalHost::Impl {
 		return pipelines_ready && rt.ready() && rt.device() != nil && rt.queue() != nil &&
 		       rt.library() != nil && rt.device() == built_device &&
 		       rt.library() == built_library && built_queue_epoch != 0u &&
-		       metal_internal::metal_queue_epoch(rt.queue()) == built_queue_epoch;
+		       sidecar_metal_internal::metal_queue_epoch(rt.queue()) == built_queue_epoch;
 	}
 
 	void invalidate_stale_runtime();
@@ -364,11 +364,12 @@ struct SidecarMetalHost::Impl {
 		d2_next_pos = at;
 	}
 
-	void release_dflash2(metal_internal::MetalDflash2 &m, bool sync_target_queue = true);
+	void release_dflash2(sidecar_metal_internal::MetalDflash2 &m,
+	                     bool sync_target_queue = true);
 	int build_dflash2_head(const std::vector<float> &lm_head, uint32_t V, uint32_t H,
-	                       metal_internal::MetalDflash2 &m);
+	                       sidecar_metal_internal::MetalDflash2 &m);
 	int build_dflash2(const DFlash2ModelStore &store, const SidecarTargetBridge &tb,
-	                  metal_internal::MetalDflash2 &m, std::string *err);
+	                  sidecar_metal_internal::MetalDflash2 &m, std::string *err);
 	void encode_d2_head_norm_rope(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x,
 	                              id<MTLBuffer> norm_w, uint32_t n_rows, uint32_t n_heads,
 	                              uint32_t pos0) const;
@@ -391,7 +392,7 @@ struct SidecarMetalHost::Impl {
 	int reset_dflash2_state();
 
 	/* EAGLE-3 */
-	void release_eagle3(metal_internal::MetalEagle3 &m, bool sync_target_queue = true);
+	void release_eagle3(sidecar_metal_internal::MetalEagle3 &m, bool sync_target_queue = true);
 	int ensure_e3_kv_cap(uint32_t need_len);
 	int ensure_e3_draft_cap(uint32_t need_steps);
 	void e3_encode_head_norm_rope(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x,
@@ -403,7 +404,7 @@ struct SidecarMetalHost::Impl {
 	int e3_draft_pass(const SidecarTargetBridge &tb, int32_t anchor_token, uint32_t pos,
 	                  uint32_t n_steps, bool want_logits);
 	int build_eagle3(const Eagle3ModelStore &store, const SidecarTargetBridge &tb,
-	                 metal_internal::MetalEagle3 &m, std::string *err);
+	                 sidecar_metal_internal::MetalEagle3 &m, std::string *err);
 	int load_eagle3_drafter(const std::string &dir, std::string *err);
 	int commit_eagle3_taps(const SidecarTargetBridge &tb, const int32_t *accepted_tokens,
 	                       uint32_t n_accepted_tokens);

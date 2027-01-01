@@ -9,7 +9,9 @@
 #import <Metal/Metal.h>
 
 #include "backend/metal/quant/metal_quant_helpers.h"
+#include "backend/common/backend.h"
 #include "backend/metal/quant/metal_quant_mlx_internal.h"
+#include "core/engine_options.h"
 #include "backend/metal/quant/metal_quant_ops.h"
 #include "core/model_config.h"
 #include "quant/quant_format.h"

@@ -10,7 +10,8 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
-#include "backend/metal/quant/metal_quant_ops.h"
+#include "backend/common/backend.h"
+#include "core/engine_options.h"
 #include "shared/metal_params.h"
 
 #include <cerrno>

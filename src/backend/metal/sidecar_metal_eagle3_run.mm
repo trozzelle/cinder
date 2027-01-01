@@ -14,7 +14,8 @@
 #include "backend/metal/metal_runtime.h"
 #include "backend/metal/quant/metal_quant_ops.h"
 #include "backend/metal/sidecar_metal.h"
-#include "core/model_config.h"
+#include "core/engine_options.h"
+#include "formats/eagle3_model.h"
 #include "shared/metal_params.h"
 
 #include <algorithm>
@@ -55,7 +56,7 @@ int SidecarMetalHost::Impl::e3_encode_forward_steps(id<MTLComputeCommandEncoder>
                                                     uint32_t n_rows, uint32_t pos_base,
                                                     uint32_t kv_start, id<MTLBuffer> out_buf) const
 {
-	const metal_internal::MetalEagle3 &m = e3;
+	const sidecar_metal_internal::MetalEagle3 &m = e3;
 	const uint32_t H = m.H;
 	const uint32_t I = m.I;
 	const float eps = m.cfg.rms_eps;
@@ -66,7 +67,7 @@ int SidecarMetalHost::Impl::e3_encode_forward_steps(id<MTLComputeCommandEncoder>
 		encode_copy_f32(enc, hid_buf, m.x, n_rows * H);
 
 	for (size_t l = 0u; rc == 0 && l < m.layers.size(); l++) {
-		const metal_internal::MetalEagle3Layer &el = m.layers[l];
+		const sidecar_metal_internal::MetalEagle3Layer &el = m.layers[l];
 		id<MTLBuffer> attn_in = nil;
 		if (l == 0u && el.attn_in_dim == 2u * H) {
 			Eagle3ConcatNormParams cp{};
@@ -183,12 +184,12 @@ int SidecarMetalHost::Impl::e3_draft_pass(const SidecarTargetBridge &tb, int32_t
 		invalidate_stale_runtime();
 		return -ENODEV;
 	}
-	metal_internal::MetalEagle3 &m = e3;
+	sidecar_metal_internal::MetalEagle3 &m = e3;
 	const MetalWeight *target_emb = static_cast<const MetalWeight *>(tb.embed_tokens_weight);
 	const MetalWeight *target_head = static_cast<const MetalWeight *>(tb.lm_head_weight);
-	if (!m.own_embed && !metal_internal::valid_borrowed_embed(target_emb, m.H, m.V))
+	if (!m.own_embed && !sidecar_metal_internal::valid_borrowed_embed(target_emb, m.H, m.V))
 		return -EINVAL;
-	if (!m.own_head && !metal_internal::valid_borrowed_head(target_head, m.H, m.V))
+	if (!m.own_head && !sidecar_metal_internal::valid_borrowed_head(target_head, m.H, m.V))
 		return -EINVAL;
 
 	const uint32_t H = m.H;
@@ -294,13 +295,14 @@ int SidecarMetalHost::Impl::commit_eagle3_taps(const SidecarTargetBridge &tb,
 
 	id<MTLBuffer> tap_stage_buf = nil;
 	size_t row_floats = 0u;
-	int rc = metal_internal::validate_tap_stage(tb, e3.n_taps, e3.cfg.target_hidden_size, 0u,
-	                                            n_accepted_tokens, tap_stage_buf, row_floats);
+	int rc = sidecar_metal_internal::validate_tap_stage(
+		tb, e3.n_taps, e3.cfg.target_hidden_size, 0u, n_accepted_tokens, tap_stage_buf,
+		row_floats);
 	if (rc != 0)
 		return rc;
 
 	const MetalWeight *target_emb = static_cast<const MetalWeight *>(tb.embed_tokens_weight);
-	if (!e3.own_embed && !metal_internal::valid_borrowed_embed(target_emb, e3.H, e3.V))
+	if (!e3.own_embed && !sidecar_metal_internal::valid_borrowed_embed(target_emb, e3.H, e3.V))
 		return -EINVAL;
 
 	for (uint32_t i = 0u; i < n_accepted_tokens; i++) {
@@ -328,7 +330,7 @@ int SidecarMetalHost::Impl::commit_eagle3_taps(const SidecarTargetBridge &tb,
 			return cap_rc;
 	}
 
-	metal_internal::MetalEagle3 &m = e3;
+	sidecar_metal_internal::MetalEagle3 &m = e3;
 	const uint32_t H = m.H;
 	const bool bak_seed = m.has_seed_hidden;
 	uint32_t cur_kv = base_kv;
@@ -345,8 +347,8 @@ int SidecarMetalHost::Impl::commit_eagle3_taps(const SidecarTargetBridge &tb,
 			encode_copy_f32(enc, m.seed_hidden, m.seed_bak, H);
 
 		for (uint32_t off = 0u; rc == 0 && off < n_accepted_tokens;
-		     off += metal_internal::kEagle3IngestChunk) {
-			const uint32_t cnt = std::min(metal_internal::kEagle3IngestChunk,
+		     off += sidecar_metal_internal::kEagle3IngestChunk) {
+			const uint32_t cnt = std::min(sidecar_metal_internal::kEagle3IngestChunk,
 			                              n_accepted_tokens - off);
 			const uint32_t chunk_pos = pos_base + off;
 			const bool chunk_use_prev = (off == 0u) ? use_prev : true;

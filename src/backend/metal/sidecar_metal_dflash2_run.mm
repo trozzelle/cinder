@@ -13,7 +13,8 @@
 #include "backend/metal/metal_runtime.h"
 #include "backend/metal/quant/metal_quant_ops.h"
 #include "backend/metal/sidecar_metal.h"
-#include "core/model_config.h"
+#include "core/engine_options.h"
+#include "formats/dflash2_model.h"
 #include "fit/head_screen.h"
 #include "shared/metal_params.h"
 
@@ -96,11 +97,11 @@ int SidecarMetalHost::Impl::d2_ingest(const SidecarTargetBridge &tb, uint32_t ro
 	}
 	if (count == 0u)
 		return 0;
-	const metal_internal::MetalDflash2 &m = d2;
+	const sidecar_metal_internal::MetalDflash2 &m = d2;
 	id<MTLBuffer> tap_stage_buf = nil;
 	size_t row_floats = 0u;
-	int rc = metal_internal::validate_tap_stage(tb, m.n_taps, m.cfg.target_hidden_size, row0,
-	                                            count, tap_stage_buf, row_floats);
+	int rc = sidecar_metal_internal::validate_tap_stage(tb, m.n_taps, m.cfg.target_hidden_size,
+	                                                    row0, count, tap_stage_buf, row_floats);
 	if (rc != 0)
 		return rc;
 	const MatmulPath mp = matmul_path();
@@ -113,9 +114,9 @@ int SidecarMetalHost::Impl::d2_ingest(const SidecarTargetBridge &tb, uint32_t ro
 			return -ENOMEM;
 
 		for (uint32_t off = 0u; rc == 0 && off < count;
-		     off += metal_internal::kDflash2IngestChunk) {
+		     off += sidecar_metal_internal::kDflash2IngestChunk) {
 			const uint32_t cnt =
-				std::min(metal_internal::kDflash2IngestChunk, count - off);
+				std::min(sidecar_metal_internal::kDflash2IngestChunk, count - off);
 			const uint32_t first = static_cast<uint32_t>(abs_first + off);
 			const size_t taps_bytes =
 				(static_cast<size_t>(row0) + off) * row_floats * sizeof(float);
@@ -127,7 +128,7 @@ int SidecarMetalHost::Impl::d2_ingest(const SidecarTargetBridge &tb, uint32_t ro
 			encode_rmsnorm(enc, m.ctx_raw, 0u, m.hidden_norm_w, m.ctx_proj, cnt, m.H,
 			               m.cfg.rms_eps);
 			for (size_t l = 0u; l < m.layers.size(); l++) {
-				const metal_internal::MetalDflash2Layer &dl = m.layers[l];
+				const sidecar_metal_internal::MetalDflash2Layer &dl = m.layers[l];
 				rc = qreg.encode_matmul(enc, m.ctx_proj, 0u, cnt, dl.k_proj,
 				                        dl.k_bias, dummy_buf, m.ctx_k, mp);
 				if (rc == 0) {
@@ -160,13 +161,13 @@ int SidecarMetalHost::Impl::d2_draft_pass(const SidecarTargetBridge &tb, int32_t
 		invalidate_stale_runtime();
 		return -ENODEV;
 	}
-	metal_internal::MetalDflash2 &m = d2;
+	sidecar_metal_internal::MetalDflash2 &m = d2;
 	const MetalWeight *target_emb = static_cast<const MetalWeight *>(tb.embed_tokens_weight);
 	const MetalWeight *target_head = static_cast<const MetalWeight *>(tb.lm_head_weight);
-	if (!m.own_embed && !metal_internal::valid_borrowed_embed(target_emb, m.H, m.V))
+	if (!m.own_embed && !sidecar_metal_internal::valid_borrowed_embed(target_emb, m.H, m.V))
 		return -EINVAL;
 	if (!m.own_head && !m.head_2b &&
-	    !metal_internal::valid_borrowed_head(target_head, m.H, m.V))
+	    !sidecar_metal_internal::valid_borrowed_head(target_head, m.H, m.V))
 		return -EINVAL;
 
 	const uint32_t B = m.B;
@@ -199,7 +200,7 @@ int SidecarMetalHost::Impl::d2_draft_pass(const SidecarTargetBridge &tb, int32_t
 		                       m.x, B, H);
 		const uint32_t is_causal = m.cfg.is_causal ? 1u : 0u;
 		for (size_t l = 0u; rc == 0 && l < m.layers.size(); l++) {
-			const metal_internal::MetalDflash2Layer &dl = m.layers[l];
+			const sidecar_metal_internal::MetalDflash2Layer &dl = m.layers[l];
 			encode_rmsnorm(enc, m.x, 0u, dl.input_ln_w, m.xn, B, H, eps);
 			id<MTLBuffer> attn_in = m.xn;
 			if (dl.attn_conv_proj.valid()) {
@@ -234,8 +235,9 @@ int SidecarMetalHost::Impl::d2_draft_pass(const SidecarTargetBridge &tb, int32_t
 			ap.kv_cap = m.kv_cap;
 			ap.sliding_window = sw;
 			ap.is_causal = is_causal;
-			const NSUInteger tg_bytes = static_cast<NSUInteger>(metal_internal::align16(
-				static_cast<size_t>(win_len + B) * sizeof(float)));
+			const NSUInteger tg_bytes =
+				static_cast<NSUInteger>(sidecar_metal_internal::align16(
+					static_cast<size_t>(win_len + B) * sizeof(float)));
 			[enc setComputePipelineState:pso_d2_attn];
 			[enc setBuffer:m.q offset:0 atIndex:0];
 			[enc setBuffer:m.k offset:0 atIndex:1];

@@ -34,7 +34,7 @@
 
 namespace cinder
 {
-namespace metal_internal
+namespace sidecar_metal_internal
 {
 
 uint64_t metal_queue_epoch(id<MTLCommandQueue> q)
@@ -57,7 +57,7 @@ uint64_t metal_queue_epoch(id<MTLCommandQueue> q)
 	return [num unsignedLongLongValue];
 }
 
-} /* namespace metal_internal */
+} /* namespace sidecar_metal_internal */
 
 SidecarMetalHost::Impl::Impl(MetalRuntime &rt_in, MetalQuantRegistry &qreg_in,
                              MetalSidecarTargetBridge bridge_in)
@@ -143,29 +143,29 @@ int SidecarMetalHost::Impl::ensure_pipelines(std::string *err)
 	}
 	built_device = rt.device();
 	built_library = rt.library();
-	built_queue_epoch = metal_internal::metal_queue_epoch(rt.queue());
+	built_queue_epoch = sidecar_metal_internal::metal_queue_epoch(rt.queue());
 	pipelines_ready = true;
 	return 0;
 }
 
 void SidecarMetalHost::Impl::release_pipelines()
 {
-	metal_internal::release_pso(pso_rmsnorm);
-	metal_internal::release_pso(pso_swiglu);
-	metal_internal::release_pso(pso_add_res);
-	metal_internal::release_pso(pso_copy_f32);
-	metal_internal::release_pso(pso_head_screen_draft_2b);
-	metal_internal::release_pso(pso_d2_head_norm_rope);
-	metal_internal::release_pso(pso_d2_ring_store);
-	metal_internal::release_pso(pso_d2_causal_conv);
-	metal_internal::release_pso(pso_d2_attn);
-	metal_internal::release_pso(pso_d2_topk);
-	metal_internal::release_pso(pso_d2_greedy);
-	metal_internal::release_pso(pso_e3_head_norm_rope);
-	metal_internal::release_pso(pso_e3_concat_norm);
-	metal_internal::release_pso(pso_e3_kv_append);
-	metal_internal::release_pso(pso_e3_causal_gqa);
-	metal_internal::release_pso(pso_e3_argmax_d2t);
+	sidecar_metal_internal::release_pso(pso_rmsnorm);
+	sidecar_metal_internal::release_pso(pso_swiglu);
+	sidecar_metal_internal::release_pso(pso_add_res);
+	sidecar_metal_internal::release_pso(pso_copy_f32);
+	sidecar_metal_internal::release_pso(pso_head_screen_draft_2b);
+	sidecar_metal_internal::release_pso(pso_d2_head_norm_rope);
+	sidecar_metal_internal::release_pso(pso_d2_ring_store);
+	sidecar_metal_internal::release_pso(pso_d2_causal_conv);
+	sidecar_metal_internal::release_pso(pso_d2_attn);
+	sidecar_metal_internal::release_pso(pso_d2_topk);
+	sidecar_metal_internal::release_pso(pso_d2_greedy);
+	sidecar_metal_internal::release_pso(pso_e3_head_norm_rope);
+	sidecar_metal_internal::release_pso(pso_e3_concat_norm);
+	sidecar_metal_internal::release_pso(pso_e3_kv_append);
+	sidecar_metal_internal::release_pso(pso_e3_causal_gqa);
+	sidecar_metal_internal::release_pso(pso_e3_argmax_d2t);
 	built_device = nil;
 	built_library = nil;
 	built_queue_epoch = 0u;
