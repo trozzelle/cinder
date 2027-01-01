@@ -131,6 +131,29 @@ std::string CinderServer::format_models_json() const
 	return json_stringify(root);
 }
 
+std::pair<GpuChoice, GpuChoice> resolve_status_placement_gpus(const EngineOptions &eo)
+{
+	switch (eo.mode) {
+	case ExecMode::SingleCpu:
+		return {GpuChoice::Cpu, GpuChoice::Cpu};
+	case ExecMode::SingleMetal:
+		return {GpuChoice::Metal, GpuChoice::Metal};
+	case ExecMode::SingleHip:
+		return {GpuChoice::Hip, GpuChoice::Hip};
+	case ExecMode::SingleCuda:
+		return {GpuChoice::Cuda, GpuChoice::Cuda};
+	case ExecMode::LayerSplit:
+	case ExecMode::ExpertSplit:
+		return {eo.first_gpu, eo.second_gpu};
+	case ExecMode::PrefillDecode:
+	case ExecMode::PrefillAccel:
+		return {eo.prefill_gpu, eo.decode_gpu};
+	case ExecMode::Speculative:
+		return {eo.target_gpu, eo.draft_gpu};
+	}
+	return {eo.first_gpu, eo.second_gpu};
+}
+
 std::string CinderServer::format_status_json(bool engine_resident) const
 {
 	const Phase p = phase_.load(std::memory_order_acquire);
@@ -302,6 +325,17 @@ std::string CinderServer::format_status_json(bool engine_resident) const
 		cobj["layer_split_pipeline"] = std::move(lp);
 	}
 
+	if (engine_resident && !is_dedicated) {
+		const auto [first_gpu, second_gpu] =
+			resolve_status_placement_gpus(engine_.options());
+		JsonValue pl = JsonValue::make_object();
+		pl["split_layer"] = static_cast<int64_t>(engine_.resolved_split_layer());
+		pl["n_layers"] = static_cast<int64_t>(engine_.config().n_layers);
+		pl["first_gpu"] = fit_gpu_choice_name(first_gpu);
+		pl["second_gpu"] = fit_gpu_choice_name(second_gpu);
+		cobj["placement"] = std::move(pl);
+	}
+
 	JsonValue item = JsonValue::make_object();
 	item["id"] = model_alias_;
 	item["cinder"] = std::move(cobj);
@@ -313,6 +347,19 @@ std::string CinderServer::format_status_json(bool engine_resident) const
 	root["object"] = "list";
 	root["data"] = std::move(data);
 	root["logging"] = make_logging_config_json(log::runtime_state());
+
+	HostUmaStats uma;
+	if (probe_host_uma_stats(uma)) {
+		JsonValue hw = JsonValue::make_object();
+		hw["uma_total_bytes"] = static_cast<int64_t>(uma.total_bytes);
+		hw["uma_used_bytes"] = static_cast<int64_t>(uma.used_bytes);
+		hw["uma_wired_bytes"] = static_cast<int64_t>(uma.wired_bytes);
+		hw["uma_active_bytes"] = static_cast<int64_t>(uma.active_bytes);
+		hw["uma_free_bytes"] = static_cast<int64_t>(uma.free_bytes);
+		hw["metal_wired_limit_bytes"] = static_cast<int64_t>(uma.metal_wired_limit_bytes);
+		root["hardware"] = std::move(hw);
+	}
+
 	return json_stringify(root);
 }
 

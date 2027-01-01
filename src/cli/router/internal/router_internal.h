@@ -136,7 +136,6 @@ bool parse_responses_item_path(std::string_view path, std::string &out_id,
                                bool &out_is_input_items);
 
 JsonValue fit_plan_to_json(const FitPlan &plan);
-void apply_cli_overrides_to_config(RouterConfig &cfg, const RouterCliOverrides &ov);
 
 void send_ollama_custom_show_response(int client_fd, const http::HttpReplyContext &cors,
                                       const CustomOllamaModel &cm, const RouterModelConfig &base);

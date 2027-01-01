@@ -67,6 +67,19 @@ struct HardwareProfile {
 	uint64_t hip_dart_pool_bytes     = 0u;
 };
 
+struct HostUmaStats {
+	uint64_t total_bytes = 0u;
+	uint64_t used_bytes = 0u; /* wired + active + compressed */
+	uint64_t wired_bytes = 0u;
+	uint64_t active_bytes = 0u;
+	uint64_t inactive_bytes = 0u;
+	uint64_t compressed_bytes = 0u;
+	uint64_t free_bytes = 0u;
+	uint64_t metal_wired_limit_bytes = 0u;
+};
+
+bool probe_host_uma_stats(HostUmaStats &out);
+
 struct FitRequest {
 	AutoPolicy  policy                = AutoPolicy::HipFirst;
 	bool        mode_explicit         = false;

@@ -107,6 +107,9 @@ void print_router_usage()
 		"(dev.cinder.engine)\n"
 		"  --log-prompts                Record full prompt inputs in logs (emits warning)\n"
 		"  --full-logging               Enable debug level + untruncated payload logging\n"
+		"  --ui-dir PATH                Embedded Web UI static asset directory (default: "
+		"$CINDER_UI_DIR or share/cinder/ui)\n"
+		"  --no-ui                      Disable the embedded Web UI (or $CINDER_NO_UI=1)\n"
 		"  -h, --help                   Show this help text\n");
 }
 
@@ -121,9 +124,6 @@ void on_router_signal(int sig)
 }
 
 } /* namespace */
-
-namespace router_internal
-{
 
 void apply_cli_overrides_to_config(RouterConfig &cfg, const RouterCliOverrides &ov)
 {
@@ -183,9 +183,11 @@ void apply_cli_overrides_to_config(RouterConfig &cfg, const RouterCliOverrides &
 			cfg.calibration_path = env_cp;
 		}
 	}
+	if (ov.ui_dir.has_value())
+		cfg.ui_dir = *ov.ui_dir;
+	if (ov.no_ui.has_value())
+		cfg.no_ui = *ov.no_ui;
 }
-
-} /* namespace router_internal */
 
 int parse_router_cli_args(const std::vector<std::string> &args, RouterCliOverrides &out,
                           std::string &err)
@@ -395,6 +397,16 @@ int parse_router_cli_args(const std::vector<std::string> &args, RouterCliOverrid
 			out.log.log_prompts = true;
 		} else if (a == "--full-logging") {
 			out.log.full_logging = true;
+		} else if (a == "--ui-dir" || split_eq("--ui-dir", v)) {
+			if (!need_val("--ui-dir", v))
+				return -EINVAL;
+			if (v.empty()) {
+				err = "--ui-dir requires a non-empty value";
+				return -EINVAL;
+			}
+			out.ui_dir = v;
+		} else if (a == "--no-ui") {
+			out.no_ui = true;
 		} else {
 			err = "unknown router option: " + a;
 			return -EINVAL;
@@ -430,7 +442,7 @@ int cmd_serve_router(const InstallPaths &paths, const std::vector<std::string> &
 		return 1;
 	}
 
-	router_internal::apply_cli_overrides_to_config(cfg, ov);
+	apply_cli_overrides_to_config(cfg, ov);
 
 	{
 		const char *xpc = std::getenv("XPC_SERVICE_NAME");

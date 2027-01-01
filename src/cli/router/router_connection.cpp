@@ -126,6 +126,26 @@ void CinderRouterServer::handle_connection(int client_fd)
 		return;
 	}
 
+	/* Serve embedded Web UI unauthenticated before API-key check so the UI can prompt for keys. */
+	{
+		webui::StaticServeConfig wcfg;
+		{
+			std::lock_guard<std::mutex> lk(cfg_mu_);
+			wcfg = webui_cfg_;
+		}
+		if (wcfg.enabled && (req.method == "GET" || req.method == "HEAD") &&
+		    !webui::is_api_path(req.path)) {
+			const webui::StaticServeResult sr =
+				webui::try_serve_static(wcfg, req.method, req.path, req.headers);
+			if (sr.handled) {
+				req_log.ctx.quiet_poll = true;
+				record_router_req_status(client_fd, sr.status);
+				webui::send_static_response(client_fd, sr, cors);
+				return;
+			}
+		}
+	}
+
 	/* Enforce external API key on all other endpoints */
 	if (!http::verify_request_api_key(req.headers, opts_.api_key)) {
 		send_error_envelope(client_fd, 401, err_env, "authentication_error",

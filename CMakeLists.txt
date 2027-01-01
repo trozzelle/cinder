@@ -49,6 +49,7 @@ add_library(cinder_base STATIC
   src/base/audio_encode_pcm.cpp src/base/gpu_watchdog.cpp src/base/http_multipart.cpp
   ${CINDER_HTTP_TRANSPORT_SRCS} src/base/json.cpp src/base/keep_awake.cpp
   ${CINDER_LOG_SRCS} ${CINDER_NET_SOCKET_SRCS} src/base/ollama_protocol.cpp
+  src/base/webui_static.cpp
 )
 target_include_directories(cinder_base PUBLIC "${CMAKE_SOURCE_DIR}/src")
 target_link_libraries(cinder_base PUBLIC cinder_common_cxx cinder_public_headers Threads::Threads)
