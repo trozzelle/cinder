@@ -130,8 +130,8 @@ int MetalQuantRegistry::register_ops(const MetalQuantOps &ops, void *state)
 {
 	if (ops.format == WeightFormat::Unknown || !ops.name || !ops.init_pipelines ||
 	    !ops.release_pipelines || !ops.validate_bundle || !ops.supports_weight ||
-	    !ops.supports_expert_weight || !ops.encode_embed || !ops.encode_matmul ||
-	    !ops.encode_moe_gate_up || !ops.encode_moe_down)
+	    !ops.supports_expert_weight || !ops.encode_matmul || !ops.encode_moe_gate_up ||
+	    !ops.encode_moe_down)
 		return -EINVAL;
 	if (find_entry(ops.format) != nullptr)
 		return -EEXIST;
@@ -203,6 +203,16 @@ bool MetalQuantRegistry::supports_expert_weight(const MetalExpertWeight &w) cons
 {
 	const Entry *e = find_entry(w.format);
 	return e && e->ops.supports_expert_weight && e->ops.supports_expert_weight(e->state, w);
+}
+
+bool MetalQuantRegistry::supports_embed(const MetalWeight &w) const
+{
+	const Entry *e = find_entry(w.format);
+	if (!e || !e->ops.encode_embed)
+		return false;
+	if (e->ops.supports_embed)
+		return e->ops.supports_embed(e->state, w);
+	return e->ops.supports_weight && e->ops.supports_weight(e->state, w);
 }
 
 bool MetalQuantRegistry::supports_grouped_moe(WeightFormat fmt) const

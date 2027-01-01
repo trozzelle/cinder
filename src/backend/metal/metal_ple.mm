@@ -53,6 +53,22 @@ int MetalBackend::compute_gemma4_ple_tokens_metal(const int32_t *token_ids, uint
 		return rc;
 	if (gemma4_ple_inp_buf_ == nil || gemma4_ple_cur_buf_ == nil || gemma4_ple_gate_buf_ == nil)
 		return -ENOMEM;
+	if (gemma4_ple_model_proj_is_fused_ && n_local > 0u) {
+		size_t needed_bytes = 0u;
+		if (__builtin_mul_overflow(static_cast<size_t>(n_tokens),
+		                           static_cast<size_t>(total_ple_cols), &needed_bytes) ||
+		    __builtin_mul_overflow(needed_bytes, sizeof(float), &needed_bytes))
+			return -EINVAL;
+		if (needed_bytes > gemma4_ple_fused_out_cap_bytes_ ||
+		    gemma4_ple_fused_out_buf_ == nil) {
+			free_buf(gemma4_ple_fused_out_buf_);
+			gemma4_ple_fused_out_cap_bytes_ = 0u;
+			gemma4_ple_fused_out_buf_ = alloc_shared_buf(needed_bytes);
+			if (gemma4_ple_fused_out_buf_ == nil)
+				return -ENOMEM;
+			gemma4_ple_fused_out_cap_bytes_ = needed_bytes;
+		}
+	}
 
 	const float emb_scale = cfg_.embed_scale;
 	const float tok_ple_scale = std::sqrt(static_cast<float>(ple_d));
@@ -130,13 +146,34 @@ int MetalBackend::compute_gemma4_ple_tokens_metal(const int32_t *token_ids, uint
 			if (enc == nil)
 				return -ENOMEM;
 
+			if (gemma4_ple_model_proj_is_fused_) {
+				encode_matmul(enc, gemma4_ple_inp_buf_, n_tokens,
+				              gemma4_ple_model_proj_fused_, nil,
+				              gemma4_ple_fused_out_buf_);
+			}
 			for (uint32_t i = 0u; i < n_local; i++) {
 				const NSUInteger layer_byte_off = static_cast<NSUInteger>(i) *
 				                                  scratch_tokens_ * ple_d *
 				                                  sizeof(float);
-				encode_matmul(enc, gemma4_ple_inp_buf_, n_tokens,
-				              gemma4_ple_model_proj_layers_[i], nil,
-				              gemma4_ple_gate_buf_);
+				if (gemma4_ple_model_proj_is_fused_) {
+					const uint32_t gl = layer_start_ + i;
+					for (uint32_t t = 0u; t < n_tokens; t++) {
+						const NSUInteger src_off = static_cast<NSUInteger>(
+							(static_cast<size_t>(t) * total_ple_cols +
+						         static_cast<size_t>(gl) * ple_d) *
+							sizeof(float));
+						const NSUInteger dst_off = static_cast<NSUInteger>(
+							static_cast<size_t>(t) * ple_d *
+							sizeof(float));
+						encode_copy_f32(enc, gemma4_ple_fused_out_buf_,
+						                gemma4_ple_gate_buf_, ple_d,
+						                src_off, dst_off);
+					}
+				} else {
+					encode_matmul(enc, gemma4_ple_inp_buf_, n_tokens,
+					              gemma4_ple_model_proj_layers_[i], nil,
+					              gemma4_ple_gate_buf_);
+				}
 				encode_vec_scale(enc, gemma4_ple_gate_buf_, n_tokens * ple_d,
 				                 inv_sqrt_d);
 				encode_rmsnorm(enc, gemma4_ple_gate_buf_, 0u,
@@ -326,6 +363,8 @@ int MetalBackend::load_gemma4_ple_weights(const ModelStore &store,
 	if (rc != 0)
 		return rc;
 
+	free_weight(gemma4_ple_model_proj_fused_);
+	gemma4_ple_model_proj_is_fused_ = false;
 	const uint32_t n_local = layer_end_ - layer_start_;
 	gemma4_ple_model_proj_layers_.resize(n_local);
 	if (n_local > 0u) {
@@ -335,61 +374,41 @@ int MetalBackend::load_gemma4_ple_weights(const ModelStore &store,
 			std::vector<MetalWeight *> slice_outs(n_local);
 			for (uint32_t i = 0u; i < n_local; i++)
 				slice_outs[i] = &gemma4_ple_model_proj_layers_[i];
+			SlicePlanStatus split_status = SlicePlanStatus::HardError;
 			rc = upload_matrix_row_ranges(
 				mp, slice_rows.data(), n_local, slice_outs.data(),
-				static_cast<uint64_t>(layer_start_) * cfg_.gemma4_ple_dim);
-			if (rc != 0)
+				static_cast<uint64_t>(layer_start_) * cfg_.gemma4_ple_dim,
+				&split_status);
+			if (rc == -ENOTSUP && split_status == SlicePlanStatus::Unsliceable) {
+				if (mp.dims[0] != cfg_.d_model || mp.dims[1] != total_ple_cols)
+					return -EINVAL;
+				rc = upload_matrix_weight(mp, gemma4_ple_model_proj_fused_);
+				if (rc != 0)
+					return rc;
+				gemma4_ple_model_proj_is_fused_ = true;
+			} else if (rc != 0) {
 				return rc;
+			}
 		} else if (mp.ndims == 3u) {
-			WeightBundle wb{};
-			rc = store.materialize_bundle(mp, plane_scratch_, wb, nullptr);
-			if (rc != 0)
-				return rc;
-			if (!wb.materialized || wb.n_planes == 0u || wb.n_planes > kMaxWeightPlanes)
+			if (mp.dims[0] == 0u || mp.dims[1] == 0u ||
+			    mp.dims[0] > std::numeric_limits<uint32_t>::max() ||
+			    mp.dims[1] > std::numeric_limits<uint32_t>::max() ||
+			    mp.dims[2] < layer_end_)
 				return -EINVAL;
-			rc = quant_reg_.validate_bundle(wb, static_cast<uint32_t>(mp.dims[0]),
-			                                static_cast<uint32_t>(mp.dims[1]), true);
-			if (rc != 0)
-				return rc;
+			const uint32_t K = static_cast<uint32_t>(mp.dims[0]);
+			const uint32_t R = static_cast<uint32_t>(mp.dims[1]);
 			for (uint32_t i = 0u; i < n_local; i++) {
 				const uint32_t gl = layer_start_ + i;
-				MetalWeight &dst = gemma4_ple_model_proj_layers_[i];
-				dst.format = wb.format;
-				dst.type = (wb.ggml_type != GgmlType::Unknown) ? wb.ggml_type
-				                                               : mp.type;
-				dst.n_planes = wb.n_planes;
-				dst.bits = wb.bits;
-				dst.group_size = wb.group_size;
-				dst.format_flags = wb.format_flags;
-				dst.format_meta[0] = wb.format_meta[0];
-				dst.format_meta[1] = wb.format_meta[1];
-				dst.K = static_cast<uint32_t>(mp.dims[0]);
-				dst.R = static_cast<uint32_t>(mp.dims[1]);
-				for (uint32_t p = 0u; p < wb.n_planes; p++) {
-					const WeightPlane &pl = wb.planes[p];
-					uint64_t exp_stride = 0u;
-					size_t byte_off = 0u, slice_bytes = 0u;
-					if (!pl.data ||
-					    weight_plane_expert_slice_span(pl, mp.dims[1], gl, 1u,
-					                                   exp_stride, byte_off,
-					                                   slice_bytes) != 0 ||
-					    slice_bytes == 0u)
-						return -EINVAL;
-					id<MTLBuffer> buf =
-						upload_raw_buf(pl.data + byte_off, slice_bytes);
-					if (buf == nil)
-						return -ENOMEM;
-					dst.bufs[p] = buf;
-					dst.plane_dtypes[p] = pl.dtype;
-					dst.plane_layouts[p] = pl.layout;
-					dst.row_bytes[p] = pl.row_bytes;
-					dst.plane_bytes[p] = slice_bytes;
-					dst.tile_r[p] = pl.tile_r;
-					dst.tile_k[p] = pl.tile_k;
-					dst.tile_row_phase[p] = pl.tile_row_phase;
-				}
-				if (!quant_reg_.supports_weight(dst))
-					return -ENOTSUP;
+				WeightBundle raw_1exp{}, wb_2d{};
+				rc = store.materialize_expert_slice(mp, gl, plane_scratch_,
+				                                    raw_1exp, nullptr);
+				if (rc == 0)
+					rc = unwrap_expert_compute_bundle(raw_1exp, K, R, wb_2d);
+				if (rc == 0)
+					rc = upload_matrix_bundle(wb_2d, mp.type, K, R,
+					                          gemma4_ple_model_proj_layers_[i]);
+				if (rc != 0)
+					return rc;
 			}
 		} else {
 			return -EINVAL;

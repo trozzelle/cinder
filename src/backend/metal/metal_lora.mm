@@ -21,6 +21,7 @@
 #include <vector>
 #include "core/lora_types.h"
 #include "formats/lora.h"
+#include "formats/lora_bind.h"
 
 namespace cinder::metal_internal
 {
@@ -53,168 +54,134 @@ int MetalBackend::load_lora_adapter(uint32_t adapter_id, const LoraAdapter &adap
 	} lora_guard{this, loaded};
 	@autoreleasepool {
 		for (const LoraTensor &t : adapter.tensors) {
-			if (experts_only_)
-				continue;
+			const bool valid_layer_idx =
+				(t.key.layer_idx >= 0 &&
+			         static_cast<uint32_t>(t.key.layer_idx) < cfg_.n_layers);
 			if (t.key.target == LoraTarget::LmHead) {
-				if (!has_head_ || !lm_head_.valid())
+				if (experts_only_ || !has_head_ || !lm_head_.valid())
 					continue;
-			} else {
-				if (t.key.layer_idx < 0 ||
-				    static_cast<uint32_t>(t.key.layer_idx) < layer_start_ ||
-				    static_cast<uint32_t>(t.key.layer_idx) >= layer_end_) {
-					continue;
-				}
+			} else if (t.key.target != LoraTarget::AttnKvB && valid_layer_idx &&
+			           (experts_only_ ||
+			            static_cast<uint32_t>(t.key.layer_idx) < layer_start_ ||
+			            static_cast<uint32_t>(t.key.layer_idx) >= layer_end_)) {
+				continue;
 			}
-			if (t.rank == 0u || t.in_dim == 0u || t.out_dim == 0u ||
-			    !std::isfinite(t.base_scale) ||
-			    t.a_f16.size() != static_cast<size_t>(t.rank) * t.in_dim ||
-			    t.b_f16.size() != static_cast<size_t>(t.out_dim) * t.rank) {
-				if (err) {
-					*err = "invalid LoRA tensor dimensions or payload "
-					       "for '" +
-					       t.canonical_name + "'";
-				}
-				return -EINVAL;
-			}
-
 			bool fused_qkv = false;
 			bool fused_gu = false;
 			bool fused_qkvz = false;
-			bool split_qkv = false;
-			if (t.key.layer_idx >= 0) {
+			bool fused_ba = false;
+			const MetalLayerWeights *lw_ptr = nullptr;
+			if (valid_layer_idx &&
+			    static_cast<uint32_t>(t.key.layer_idx) >= layer_start_ &&
+			    static_cast<uint32_t>(t.key.layer_idx) < layer_end_) {
 				const size_t local_idx =
 					static_cast<size_t>(t.key.layer_idx) - layer_start_;
-				if (local_idx >= layers_.size())
-					continue;
-				const MetalLayerWeights &lw = layers_[local_idx];
-				fused_qkv = lw.has_fused_qkv && lw.attn_qkv_full.valid();
-				fused_gu = lw.has_ffn_gate_up && lw.ffn_gate_up.valid();
-				fused_qkvz = lw.has_fused_qkvz && lw.attn_qkvz.valid();
-				split_qkv = lw.split_fused_qkv;
+				if (local_idx < layers_.size()) {
+					lw_ptr = &layers_[local_idx];
+					fused_qkv = lw_ptr->has_fused_qkv &&
+					            lw_ptr->attn_qkv_full.valid();
+					fused_gu = lw_ptr->has_ffn_gate_up &&
+					           lw_ptr->ffn_gate_up.valid();
+					fused_qkvz =
+						lw_ptr->has_fused_qkvz && lw_ptr->attn_qkvz.valid();
+					fused_ba = lw_ptr->has_fused_ba && lw_ptr->ssm_ba.valid();
+				}
 			}
 
-			ResolvedLoraTarget resolved{};
-			if (!resolve_lora_target_for_model(t, cfg_, fused_qkv, fused_gu, resolved,
-			                                   err, fused_qkvz))
-				return -EINVAL;
+			LayerProjectionLayout layout = make_layer_projection_layout(
+				cfg_, t.key.layer_idx, fused_qkv, fused_gu, fused_qkvz, fused_ba);
+			if (lw_ptr) {
+				const uint32_t lid = static_cast<uint32_t>(t.key.layer_idx);
+				if (!layout.is_linear_attn &&
+				    cfg_.layer_kind(lid) == LayerKind::FullAttention &&
+				    !lw_ptr->mla.present) {
+					if (fused_qkv &&
+					    static_cast<uint64_t>(lw_ptr->attn_qkv_full.R) >
+					            2ull * layout.kv_dim) {
+						layout.q_dim = static_cast<uint32_t>(
+							static_cast<uint64_t>(
+								lw_ptr->attn_qkv_full.R) -
+							2ull * layout.kv_dim);
+					} else if (!fused_qkv && lw_ptr->attn_q.valid()) {
+						layout.q_dim = lw_ptr->attn_q.R;
+					}
+				}
+				if (fused_gu && lw_ptr->ffn_gate_up.R >= 2u &&
+				    (lw_ptr->ffn_gate_up.R & 1u) == 0u) {
+					layout.d_ff = lw_ptr->ffn_gate_up.R / 2u;
+				} else if (!fused_gu && lw_ptr->ffn_up.valid()) {
+					layout.d_ff = lw_ptr->ffn_up.R;
+				} else if (!fused_gu && lw_ptr->ffn_gate.valid()) {
+					layout.d_ff = lw_ptr->ffn_gate.R;
+				}
+			}
+			std::vector<BoundLoraSlice> slices;
+			int rc = resolve_lora_bindings_for_tensor(t, layout, slices, err);
+			if (rc != 0)
+				return rc;
+			if (slices.empty())
+				continue;
 
-			if (t.key.target == LoraTarget::AttnQkv && split_qkv) {
-				const MetalLayerWeights &lw =
-					layers_[static_cast<size_t>(t.key.layer_idx) -
-				                layer_start_];
-				if (!lw.attn_q.valid() || !lw.attn_k.valid() ||
-				    !lw.attn_v.valid()) {
+			for (const BoundLoraSlice &sl : slices) {
+				const MetalWeight *base = find_loaded_base_weight(sl.base_key);
+				if (!base || !base->valid()) {
 					if (err) {
 						*err = "LoRA target '" + t.canonical_name +
-						       "' does not match a loaded "
-						       "projection on Metal backend";
+						       "' does not match a loaded projection on "
+						       "Metal backend";
 					}
 					return -EINVAL;
 				}
-				const uint64_t expected_out = static_cast<uint64_t>(lw.attn_q.R) +
-				                              lw.attn_k.R + lw.attn_v.R;
-				if (lw.attn_q.K != t.in_dim || lw.attn_k.K != t.in_dim ||
-				    lw.attn_v.K != t.in_dim || expected_out != t.out_dim) {
+				if (base->K != sl.in_dim ||
+				    static_cast<uint64_t>(sl.out_offset) + sl.out_dim > base->R ||
+				    static_cast<uint64_t>(sl.b_row_offset) + sl.out_dim >
+				            t.out_dim) {
 					if (err) {
 						*err = "LoRA shape mismatch for '" +
-						       t.canonical_name +
-						       "' (adapter in=" + std::to_string(t.in_dim) +
-						       " out=" + std::to_string(t.out_dim) +
-						       ", base in=" + std::to_string(lw.attn_q.K) +
-						       " out=" + std::to_string(expected_out) + ")";
+						       t.canonical_name + "' (adapter in=" +
+						       std::to_string(sl.in_dim) +
+						       " out=" + std::to_string(sl.out_dim) +
+						       " off=" + std::to_string(sl.out_offset) +
+						       ", base in=" + std::to_string(base->K) +
+						       " out=" + std::to_string(base->R) + ")";
 					}
 					return -EINVAL;
 				}
-				id<MTLBuffer> shared_a = upload_raw_buf(
-					t.a_f16.data(), t.a_f16.size() * sizeof(uint16_t));
-				if (shared_a == nil) {
+			}
+
+			id<MTLBuffer> shared_a =
+				upload_raw_buf(t.a_f16.data(), t.a_f16.size() * sizeof(uint16_t));
+			if (shared_a == nil) {
+				if (err)
+					*err = "failed to allocate Metal buffer for LoRA adapter";
+				return -ENOMEM;
+			}
+			for (const BoundLoraSlice &sl : slices) {
+				MetalLoraTarget mt;
+				mt.base_key = sl.base_key;
+				mt.in_dim = sl.in_dim;
+				mt.out_dim = sl.out_dim;
+				mt.out_offset = sl.out_offset;
+				mt.rank = t.rank;
+				mt.base_scale = t.base_scale;
+				mt.a_buf = [shared_a retain];
+				rt_.residency().track(mt.a_buf);
+				mt.b_buf = upload_raw_buf(
+					t.b_f16.data() +
+						static_cast<size_t>(sl.b_row_offset) * t.rank,
+					static_cast<size_t>(sl.out_dim) * t.rank *
+						sizeof(uint16_t));
+				if (mt.b_buf == nil) {
+					rt_.residency().untrack(mt.a_buf);
+					free_buf(shared_a);
 					if (err)
 						*err = "failed to allocate Metal buffer "
 						       "for LoRA adapter";
 					return -ENOMEM;
 				}
-				struct SplitSlice {
-					LoraTarget target;
-					uint32_t row_off;
-					uint32_t out_dim;
-				};
-				const SplitSlice slices[3] = {
-					{LoraTarget::AttnQ, 0u, lw.attn_q.R},
-					{LoraTarget::AttnK, lw.attn_q.R, lw.attn_k.R},
-					{LoraTarget::AttnV, lw.attn_q.R + lw.attn_k.R, lw.attn_v.R},
-				};
-				for (const SplitSlice &sl : slices) {
-					MetalLoraTarget mt;
-					mt.base_key = LoraSlotKey{t.key.layer_idx, sl.target};
-					mt.in_dim = t.in_dim;
-					mt.out_dim = sl.out_dim;
-					mt.out_offset = 0u;
-					mt.rank = t.rank;
-					mt.base_scale = t.base_scale;
-					mt.a_buf = [shared_a retain];
-					rt_.residency().track(mt.a_buf);
-					mt.b_buf = upload_raw_buf(
-						t.b_f16.data() +
-							static_cast<size_t>(sl.row_off) * t.rank,
-						static_cast<size_t>(sl.out_dim) * t.rank *
-							sizeof(uint16_t));
-					if (mt.b_buf == nil) {
-						free_buf(mt.a_buf);
-						free_buf(shared_a);
-						if (err)
-							*err = "failed to allocate Metal "
-							       "buffer for LoRA adapter";
-						return -ENOMEM;
-					}
-					loaded.targets.push_back(std::move(mt));
-				}
-				free_buf(shared_a);
-				continue;
+				loaded.targets.push_back(std::move(mt));
 			}
-
-			const MetalWeight *base = find_loaded_base_weight(resolved.base_key);
-			if (!base || !base->valid()) {
-				if (err) {
-					*err = "LoRA target '" + t.canonical_name +
-					       "' does not match a loaded projection on "
-					       "Metal backend";
-				}
-				return -EINVAL;
-			}
-			if (base->K != t.in_dim ||
-			    static_cast<uint64_t>(resolved.out_offset) + resolved.out_dim >
-			            base->R) {
-				if (err) {
-					*err = "LoRA shape mismatch for '" + t.canonical_name +
-					       "' (adapter in=" + std::to_string(t.in_dim) +
-					       " out=" + std::to_string(t.out_dim) +
-					       " off=" + std::to_string(resolved.out_offset) +
-					       ", base in=" + std::to_string(base->K) +
-					       " out=" + std::to_string(base->R) + ")";
-				}
-				return -EINVAL;
-			}
-
-			MetalLoraTarget mt;
-			mt.base_key = resolved.base_key;
-			mt.in_dim = t.in_dim;
-			mt.out_dim = resolved.out_dim;
-			mt.out_offset = resolved.out_offset;
-			mt.rank = t.rank;
-			mt.base_scale = t.base_scale;
-			mt.a_buf =
-				upload_raw_buf(t.a_f16.data(), t.a_f16.size() * sizeof(uint16_t));
-			mt.b_buf =
-				upload_raw_buf(t.b_f16.data(), t.b_f16.size() * sizeof(uint16_t));
-			if (mt.a_buf == nil || mt.b_buf == nil) {
-				free_buf(mt.a_buf);
-				free_buf(mt.b_buf);
-				if (err)
-					*err = "failed to allocate Metal buffer for LoRA "
-					       "adapter";
-				return -ENOMEM;
-			}
-			loaded.targets.push_back(std::move(mt));
+			free_buf(shared_a);
 		}
 	}
 
@@ -304,10 +271,7 @@ const MetalWeight *MetalBackend::find_loaded_base_weight(LoraSlotKey key) const
 	case LoraTarget::AttnQkv:
 		if (lw.has_fused_qkv && lw.attn_qkv_full.valid())
 			return &lw.attn_qkv_full;
-		if (lw.has_fused_qkvz && lw.attn_qkvz.valid())
-			return &lw.attn_qkvz;
 		return lw.attn_qkv.valid() ? &lw.attn_qkv : nullptr;
-
 	case LoraTarget::AttnGate:
 		return lw.attn_gate.valid() ? &lw.attn_gate : nullptr;
 	case LoraTarget::AttnQA:
@@ -329,9 +293,13 @@ const MetalWeight *MetalBackend::find_loaded_base_weight(LoraSlotKey key) const
 	case LoraTarget::SsmOut:
 		return lw.ssm_out.valid() ? &lw.ssm_out : nullptr;
 	case LoraTarget::AttnQkvz:
+		return (lw.has_fused_qkvz && lw.attn_qkvz.valid()) ? &lw.attn_qkvz : nullptr;
 	case LoraTarget::SsmBa:
+		return (lw.has_fused_ba && lw.ssm_ba.valid()) ? &lw.ssm_ba : nullptr;
 	case LoraTarget::SsmBeta:
+		return lw.ssm_beta.valid() ? &lw.ssm_beta : nullptr;
 	case LoraTarget::SsmAlpha:
+		return lw.ssm_alpha.valid() ? &lw.ssm_alpha : nullptr;
 	case LoraTarget::AttnKvB:
 	case LoraTarget::LmHead:
 	case LoraTarget::Unknown:
@@ -350,7 +318,8 @@ void MetalBackend::rebuild_weight_slot_keys()
 		LoraTarget::AttnO,     LoraTarget::AttnQkv, LoraTarget::AttnGate,
 		LoraTarget::AttnQA,    LoraTarget::AttnQB,  LoraTarget::AttnKvAMqa,
 		LoraTarget::FfnGate,   LoraTarget::FfnUp,   LoraTarget::FfnDown,
-		LoraTarget::FfnGateUp, LoraTarget::SsmOut,
+		LoraTarget::FfnGateUp, LoraTarget::SsmOut,  LoraTarget::AttnQkvz,
+		LoraTarget::SsmBa,     LoraTarget::SsmBeta, LoraTarget::SsmAlpha,
 	};
 	if (has_head_ && lm_head_.valid())
 		weight_slot_keys_[&lm_head_] = LoraSlotKey{-1, LoraTarget::LmHead};

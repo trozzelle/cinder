@@ -203,6 +203,7 @@ cinder_add_test(NAME test_engine_fitq_metal SRCS backend/metal/test_engine_fitq_
 cinder_add_test(NAME test_engine_awq_gptq_metal SRCS backend/metal/test_engine_awq_gptq_metal.mm LIBS cinder_backend_metal cinder_backend_cpu LABELS metal)
 cinder_add_test(NAME test_engine_isq_metal SRCS backend/metal/test_engine_isq_metal.mm LIBS cinder_runtime LABELS metal)
 cinder_add_test(NAME test_engine_lora_metal SRCS backend/metal/test_engine_lora_metal.mm LIBS cinder_runtime LABELS metal)
+cinder_add_test(NAME test_metal_slice_plan_admission SRCS backend/metal/test_metal_slice_plan_admission.mm LIBS cinder_runtime LABELS metal)
 cinder_add_test(NAME test_engine_inkling2_metal SRCS modalities/inkling2/test_engine_inkling2_metal.mm LIBS cinder_runtime LABELS metal)
 cinder_add_test(NAME test_inkling2_padded_head_metal SRCS modalities/inkling2/test_inkling2_padded_head_metal.mm LIBS cinder_runtime LABELS metal)
 cinder_add_test(NAME test_engine_eagle3_metal SRCS backend/metal/test_engine_eagle3_metal.mm LIBS cinder_runtime LABELS metal)

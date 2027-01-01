@@ -108,9 +108,24 @@ void MetalBackend::encode_bidir_layer(id<MTLComputeCommandEncoder> enc, const Me
 		attn_in = x_norm_buf_;
 	}
 
-	encode_matmul(enc, attn_in, n_tokens, lw.attn_q, lw.attn_q_bias, q_raw_buf_);
-	encode_matmul(enc, attn_in, n_tokens, lw.attn_k, lw.attn_k_bias, k_buf_);
-	encode_matmul(enc, attn_in, n_tokens, lw.attn_v, lw.attn_v_bias, v_buf_);
+	if (lw.has_fused_qkv) {
+		const uint32_t q_raw_dim = lw.has_output_gate ? (2u * nh * hd) : (nh * hd);
+		const uint32_t kv_dim = nkvh * hd;
+		encode_matmul(enc, attn_in, n_tokens, lw.attn_qkv_full, lw.attn_qkv_bias,
+		              fused_qkv_buf_);
+		SplitQkvParams sqp{n_tokens, q_raw_dim, kv_dim, 0u};
+		[enc setComputePipelineState:pso_split_qkv_];
+		[enc setBuffer:fused_qkv_buf_ offset:0 atIndex:0];
+		[enc setBuffer:q_raw_buf_ offset:0 atIndex:1];
+		[enc setBuffer:k_buf_ offset:0 atIndex:2];
+		[enc setBuffer:v_buf_ offset:0 atIndex:3];
+		[enc setBytes:&sqp length:sizeof(sqp) atIndex:4];
+		dispatch_1d(enc, pso_split_qkv_, n_tokens * (q_raw_dim + 2u * kv_dim));
+	} else {
+		encode_matmul(enc, attn_in, n_tokens, lw.attn_q, lw.attn_q_bias, q_raw_buf_);
+		encode_matmul(enc, attn_in, n_tokens, lw.attn_k, lw.attn_k_bias, k_buf_);
+		encode_matmul(enc, attn_in, n_tokens, lw.attn_v, lw.attn_v_bias, v_buf_);
+	}
 
 	if (lw.attn_q_norm_w != nil)
 		encode_rmsnorm(enc, q_raw_buf_, 0u, lw.attn_q_norm_w, q_raw_buf_, n_tokens * nh, hd,

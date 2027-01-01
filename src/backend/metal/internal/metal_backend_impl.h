@@ -23,6 +23,7 @@
 #include "core/scope_types.h"
 #include "formats/model_store.h"
 #include "formats/model_weight_manifest.h"
+#include "quant/quant_slice_plan.h"
 #include "shared/metal_params.h"
 
 #include <macrdna/metal.h>
@@ -215,14 +216,20 @@ public:
 	int upload_matrix_bundle(const WeightBundle &wb, GgmlType fallback_type, uint32_t K,
 	                         uint32_t R, MetalWeight &out);
 	int upload_matrix_weight(const TensorView &tv, MetalWeight &out);
+	int upload_planned_row_slices(const WeightBundle &wb, GgmlType fallback_type, uint32_t K,
+	                              const uint32_t *rows, uint32_t n_slices,
+	                              const std::vector<WeightSlicePlan> &plans,
+	                              MetalWeight *const *outs);
 	int upload_matrix_row_ranges(const TensorView &tv, const uint32_t *rows, uint32_t n_slices,
-	                             MetalWeight *const *outs, uint64_t start_row = 0u);
+	                             MetalWeight *const *outs, uint64_t start_row = 0u,
+	                             SlicePlanStatus *out_plan_status = nullptr);
 	int upload_matrix_split_rows(const TensorView &tv, uint32_t rows_a, uint32_t rows_b,
 	                             MetalWeight &out_a, MetalWeight &out_b);
 	int upload_matrix_split_or_fused(const TensorView &tv, uint32_t rows_a, uint32_t rows_b,
 	                                 MetalWeight &out_a, MetalWeight &out_b,
 	                                 MetalWeight &out_fused, bool &has_fused);
-	int upload_fused_qkv(const FullAttnWeightManifest &a, MetalLayerWeights &lw);
+	int upload_fused_qkv(const FullAttnWeightManifest &a, MetalLayerWeights &lw,
+	                     SlicePlanStatus *out_plan_status = nullptr);
 	int upload_encoder_norms(const LayerWeightManifest &m, MetalLayerWeights &lw);
 	int upload_expert_slice(const TensorView &tv, uint32_t exp_start, uint32_t exp_end,
 	                        MetalExpertWeight &out);
@@ -596,6 +603,13 @@ public:
 	int ensure_head_screen_scratch(uint32_t out_tokens, uint32_t B, uint32_t H);
 	void stage_head_screen(const ModelWeightManifest &manifest, const ModelStore &store);
 	void prepare_head_screen(uint64_t reserve_bytes) override;
+
+	MetalWeight gemma4_ple_model_proj_fused_;
+	bool gemma4_ple_model_proj_is_fused_ = false;
+	id<MTLBuffer> gemma4_ple_fused_out_buf_ = nil;
+	size_t gemma4_ple_fused_out_cap_bytes_ = 0u;
+	std::vector<std::vector<uint8_t>> moe_bias_plane_scratch_;
+	std::vector<float> moe_bias_f32_scratch_;
 };
 
 } /* namespace cinder::metal_internal */

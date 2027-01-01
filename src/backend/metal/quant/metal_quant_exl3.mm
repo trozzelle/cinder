@@ -560,19 +560,6 @@ bool exl3_mtl_supports_expert_weight(const void *raw, const MetalExpertWeight &w
 /* Encoders                                                                   */
 /* -------------------------------------------------------------------------- */
 
-/* Embeddings are never EXL3-quantized (they stay GgmlBlock). */
-int exl3_mtl_encode_embed(const void *,
-			  id<MTLComputeCommandEncoder>,
-			  const MetalWeight &,
-			  const int32_t *,
-			  id<MTLBuffer>,
-			  id<MTLBuffer>,
-			  uint32_t,
-			  uint32_t)
-{
-	return -ENOTSUP;
-}
-
 int exl3_mtl_encode_matmul(const void *raw,
 			   id<MTLComputeCommandEncoder> enc,
 			   id<MTLBuffer> x,
@@ -1119,7 +1106,7 @@ const MetalQuantOps kExl3MetalOps = {
 	&exl3_validate_bundle,
 	&exl3_mtl_supports_weight,
 	&exl3_mtl_supports_expert_weight,
-	&exl3_mtl_encode_embed,
+	nullptr, /* encode_embed */
 	&exl3_mtl_encode_matmul,
 	&exl3_mtl_encode_moe_gate_up,
 	&exl3_mtl_encode_moe_down,

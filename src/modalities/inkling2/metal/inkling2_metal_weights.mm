@@ -344,6 +344,8 @@ int Inkling2MetalBackend::upload_weights(const Inkling2Weights &w)
 	int rc = 0;
 	if (has_embed_) {
 		rc = upload_matrix(w.token_embd, token_embd_);
+		if (rc == 0 && !quant_reg_.supports_embed(token_embd_))
+			rc = -ENOTSUP;
 		if (rc == 0)
 			rc = upload_vector(w.token_embd_norm, embd_norm_w_);
 	}

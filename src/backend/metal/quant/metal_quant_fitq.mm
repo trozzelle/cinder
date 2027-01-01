@@ -387,6 +387,18 @@ bool fitq_mtl_supports_weight(const void *raw, const MetalWeight &w)
 	return fitq_mtl_check_weight(static_cast<const FitqMetalState *>(raw), w, g);
 }
 
+bool fitq_mtl_embed_kind_ok(FitqKind kind)
+{
+	return kind == FitqKind::Int8Row || kind == FitqKind::PackedRow;
+}
+
+bool fitq_mtl_supports_embed(const void *raw, const MetalWeight &w)
+{
+	FitqGeom g;
+	return fitq_mtl_check_weight(static_cast<const FitqMetalState *>(raw), w, g) &&
+	       fitq_mtl_embed_kind_ok(g.kind);
+}
+
 bool fitq_mtl_supports_expert_weight(const void *raw, const MetalExpertWeight &w)
 {
 	FitqGeom g;
@@ -640,28 +652,19 @@ bool fitq_mtl_supports_grouped_moe_layer(const void *raw,
 /* Encoders                                                                   */
 /* -------------------------------------------------------------------------- */
 
-int fitq_mtl_encode_embed(const void *raw,
-			  id<MTLComputeCommandEncoder> enc,
-			  const MetalWeight &emb,
-			  const int32_t *token_ids_inline,
-			  id<MTLBuffer> token_ids_buf,
-			  id<MTLBuffer> out_buf,
-			  uint32_t n_tokens,
-			  uint32_t d_model)
+int fitq_mtl_encode_embed(const void *raw, id<MTLComputeCommandEncoder> enc, const MetalWeight &emb,
+                          const int32_t *token_ids_inline, id<MTLBuffer> token_ids_buf,
+                          id<MTLBuffer> out_buf, uint32_t n_tokens, uint32_t d_model)
 {
 	const auto *st = static_cast<const FitqMetalState *>(raw);
 	FitqGeom g;
 	if (!st || enc == nil || out_buf == nil || n_tokens == 0u || d_model == 0u ||
 	    d_model != emb.K || !fitq_mtl_check_weight(st, emb, g))
 		return -EINVAL;
-	if (!token_ids_inline && token_ids_buf == nil)
-		return -EINVAL;
-	if (token_ids_inline &&
-	    static_cast<uint64_t>(n_tokens) * sizeof(int32_t) > 4096u)
-		return -EINVAL;
-	if (!token_ids_inline &&
-	    static_cast<uint64_t>([token_ids_buf length]) <
-		    static_cast<uint64_t>(n_tokens) * sizeof(int32_t))
+	const uint64_t id_bytes = static_cast<uint64_t>(n_tokens) * sizeof(int32_t);
+	if (token_ids_inline ? (id_bytes > 4096u)
+	                     : (token_ids_buf == nil ||
+	                        static_cast<uint64_t>([token_ids_buf length]) < id_bytes))
 		return -EINVAL;
 
 	uint64_t out_need = 0u;
@@ -670,29 +673,20 @@ int fitq_mtl_encode_embed(const void *raw,
 	    out_need > static_cast<uint64_t>([out_buf length]))
 		return -EINVAL;
 
-	if (g.kind != FitqKind::Int8Row && g.kind != FitqKind::PackedRow)
+	if (!fitq_mtl_embed_kind_ok(g.kind))
 		return -ENOTSUP;
 
-	MetalFitqEmbedParams p{};
-	p.n_tokens    = n_tokens;
-	p.d_model     = d_model;
-	p.vocab_size  = emb.R;
-	p.w_row_bytes = emb.row_bytes[0];
-	p.code        = static_cast<uint32_t>(g.code);
-	p.row_words   = g.row_words;
-	p.unit_f32    = g.unit_f32;
-	p.w_words     = g.w_words;
+	MetalFitqEmbedParams p{
+		n_tokens,    d_model,    emb.R,    emb.row_bytes[0], static_cast<uint32_t>(g.code),
+		g.row_words, g.unit_f32, g.w_words};
 
 	const bool is_packedrow = (g.kind == FitqKind::PackedRow);
-	id<MTLComputePipelineState> pso = is_packedrow ? st->pso_embed_packedrow : st->pso_embed_int8row;
-	[enc setComputePipelineState:pso];
-	if (token_ids_inline) {
-		[enc setBytes:token_ids_inline
-		       length:static_cast<NSUInteger>(n_tokens) * sizeof(int32_t)
-		      atIndex:0];
-	} else {
+	[enc setComputePipelineState:(is_packedrow ? st->pso_embed_packedrow
+	                                           : st->pso_embed_int8row)];
+	if (token_ids_inline)
+		[enc setBytes:token_ids_inline length:static_cast<NSUInteger>(id_bytes) atIndex:0];
+	else
 		[enc setBuffer:token_ids_buf offset:0 atIndex:0];
-	}
 	[enc setBuffer:emb.bufs[0] offset:0 atIndex:1];
 	[enc setBuffer:emb.bufs[1] offset:0 atIndex:2];
 	[enc setBuffer:out_buf offset:0 atIndex:3];
@@ -1400,6 +1394,8 @@ const MetalQuantOps kFitqMetalOps = {
 	nullptr, /* encode_moe_grouped_gate_up_situ */
 	&fitq_mtl_supports_grouped_moe_layer,
 	&fitq_mtl_max_grouped_moe_rows,
+	nullptr, /* encode_matmul_blocks */
+	&fitq_mtl_supports_embed,
 };
 
 } /* namespace */

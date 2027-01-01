@@ -101,11 +101,20 @@ int MetalBackend::upload_layer(const LayerWeightManifest &m, MetalLayerWeights &
 		const bool owns_kv = (lw.kv_source_layer < 0);
 		lw.has_output_gate = m.full_attn.has_output_gate;
 		if (m.full_attn.qkv) {
+			bool upload_fused = !cfg_.is_bidirectional();
 			if (cfg_.is_bidirectional()) {
-				if ((rc = upload_fused_qkv(m.full_attn, lw)) != 0)
+				SlicePlanStatus split_status = SlicePlanStatus::HardError;
+				rc = upload_fused_qkv(m.full_attn, lw, &split_status);
+				if (rc == 0) {
+					lw.split_fused_qkv = true;
+				} else if (rc == -ENOTSUP &&
+				           split_status == SlicePlanStatus::Unsliceable) {
+					upload_fused = true;
+				} else {
 					return rc;
-				lw.split_fused_qkv = true;
-			} else {
+				}
+			}
+			if (upload_fused) {
 				if ((rc = upload_matrix_weight(*m.full_attn.qkv,
 				                               lw.attn_qkv_full)) != 0)
 					return rc;
@@ -121,6 +130,7 @@ int MetalBackend::upload_layer(const LayerWeightManifest &m, MetalLayerWeights &
 					     lw.attn_qkv_bias)) != 0)
 					return rc;
 				lw.has_fused_qkv = true;
+				lw.split_fused_qkv = false;
 				any_fused_qkv_ = true;
 			}
 		} else {
@@ -387,6 +397,8 @@ int MetalBackend::upload_shortconv_layer(const ShortConvWeightManifest &a, Metal
 
 int MetalBackend::upload_mtp_block(const MtpWeightManifest &m)
 {
+	if (!token_embd_.valid() || !quant_reg_.supports_embed(token_embd_))
+		return -ENOTSUP;
 	int rc = 0;
 	if (m.enorm && (rc = upload_f32_tensor(m.enorm, m.enorm_dim, mtp_.enorm_w)) != 0)
 		return rc;
