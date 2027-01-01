@@ -1,0 +1,10 @@
+set(CINDER_SCOPE_STORE_SRCS
+  "${CMAKE_SOURCE_DIR}/src/scope/store/scope_lens.cpp"
+  "${CMAKE_SOURCE_DIR}/src/scope/store/scope_steer.cpp"
+  "${CMAKE_SOURCE_DIR}/src/scope/store/scope_store.cpp"
+  "${CMAKE_SOURCE_DIR}/src/scope/store/scope_store_concepts.cpp"
+  "${CMAKE_SOURCE_DIR}/src/scope/store/scope_store_experts.cpp"
+  "${CMAKE_SOURCE_DIR}/src/scope/store/scope_store_lenses_jobs.cpp"
+  "${CMAKE_SOURCE_DIR}/src/scope/store/scope_store_models.cpp"
+  "${CMAKE_SOURCE_DIR}/src/scope/store/scope_store_traces.cpp"
+)

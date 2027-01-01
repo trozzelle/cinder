@@ -244,10 +244,10 @@ target_link_libraries(cinder_modalities INTERFACE
 # ---------------------------------------------------------------------------
 # L3S: Zero-GPU Scope Storage & Artifacts (ADR 0006: -Isrc ONLY, zero GPU)
 # ---------------------------------------------------------------------------
+include(src/scope/store/sources.cmake)
+
 add_library(cinder_scope_store STATIC
-  src/scope/store/scope_lens.cpp
-  src/scope/store/scope_store.cpp
-  src/scope/store/scope_steer.cpp
+  ${CINDER_SCOPE_STORE_SRCS}
 )
 target_link_libraries(cinder_scope_store PUBLIC cinder_text sqlite3)
 if(APPLE)
@@ -313,12 +313,14 @@ set_source_files_properties(src/server/routes/server_ollama.cpp PROPERTIES
 )
 target_link_libraries(cinder_server PUBLIC cinder_runtime cinder_scope)
 
+include(src/cli/scope/sources.cmake)
+
 add_library(cinder_cli STATIC
   src/cli/cinder_paths.cpp src/cli/cinder_daemon_check.cpp src/cli/cinder_doctor.cpp
   src/cli/cinder_models.cpp src/cli/cinder_toml.cpp src/cli/cinder_router_config.cpp
   src/cli/cinder_device_pool.cpp src/cli/cinder_router.cpp src/cli/cinder_ollama_store.cpp
   src/cli/cinder_chat.cpp src/cli/cinder_transcribe.cpp src/cli/cinder_speak.cpp
-  src/cli/cinder_service.cpp src/cli/cinder_scope.cpp src/cli/cinder_power.cpp
+  src/cli/cinder_service.cpp ${CINDER_CLI_SCOPE_SRCS} src/cli/cinder_power.cpp
   src/cli/cinder_http_client.cpp src/cli/cinder_bench.cpp src/cli/cinder_launch.cpp
   src/cli/cinder_merge.cpp src/cli/cinder_quantize_safetensors.cpp
   src/cli/cinder_quantize_gguf.cpp src/cli/cinder_quantize.cpp
