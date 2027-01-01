@@ -1,0 +1,14 @@
+set(CINDER_CLI_ROUTER_SRCS
+  src/cli/router/router_cli.cpp
+  src/cli/router/router_connection.cpp
+  src/cli/router/router_forward.cpp
+  src/cli/router/router_http_utils.cpp
+  src/cli/router/router_inference_prep.cpp
+  src/cli/router/router_logs.cpp
+  src/cli/router/router_observer.cpp
+  src/cli/router/router_ollama_custom.cpp
+  src/cli/router/router_ollama_pull_delete.cpp
+  src/cli/router/router_routes_admin.cpp
+  src/cli/router/router_routes_inference.cpp
+  src/cli/router/router_server.cpp
+)
