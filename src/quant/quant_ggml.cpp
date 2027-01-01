@@ -170,8 +170,8 @@ int ggml_slice_expert(const TensorView &t3d, uint32_t expert_idx, uint64_t row_o
 	if (ggml_has_global_scale(b.format_flags)) {
 		const uint64_t s_off =
 			(b.planes[1].expert_stride > 0u)
-		                ? static_cast<uint64_t>(expert_idx) * b.planes[1].expert_stride
-		                : 0u;
+				? static_cast<uint64_t>(expert_idx) * b.planes[1].expert_stride
+				: 0u;
 		if (s_off + 4u > b.planes[1].nbytes)
 			return -EINVAL;
 		res.bundle.planes[1].data = b.planes[1].data + static_cast<size_t>(s_off);
@@ -461,19 +461,19 @@ float ggml_dot_row_raw(GgmlType type, const uint8_t *row_ptr, const float *x, ui
 					const int is = l / 16;
 					const int q1 =
 						static_cast<int>((qlp[l] & 0x0Fu) |
-						                 (((qhp[l] >> 0) & 3u) << 4)) -
+					                         (((qhp[l] >> 0) & 3u) << 4)) -
 						32;
 					const int q2 =
 						static_cast<int>((qlp[l + 32] & 0x0Fu) |
-						                 (((qhp[l] >> 2) & 3u) << 4)) -
+					                         (((qhp[l] >> 2) & 3u) << 4)) -
 						32;
 					const int q3 =
 						static_cast<int>((qlp[l] >> 4) |
-						                 (((qhp[l] >> 4) & 3u) << 4)) -
+					                         (((qhp[l] >> 4) & 3u) << 4)) -
 						32;
 					const int q4 =
 						static_cast<int>((qlp[l + 32] >> 4) |
-						                 (((qhp[l] >> 6) & 3u) << 4)) -
+					                         (((qhp[l] >> 6) & 3u) << 4)) -
 						32;
 
 					sum += xn[l + 0] * (d * static_cast<float>(scp[is + 0]) *

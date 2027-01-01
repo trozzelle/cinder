@@ -139,7 +139,7 @@ int FitqStore::register_fitq_matrix(OpenCtx &ctx, const std::string &rname,
 		wb.planes[0].tile_k = kFitqTileDim;
 		wb.planes[0].row_bytes =
 			static_cast<uint32_t>((static_cast<uint64_t>(src.K) / kFitqTileDim) *
-			                      static_cast<uint64_t>(src.words_param) * 4u);
+		                              static_cast<uint64_t>(src.words_param) * 4u);
 	} else if (src.kind == FitqKind::PackedRow) {
 		const FitqCodeSpec *sp = fitq_code_spec(src.code);
 		wb.bits = sp ? (sp->bits_half / 2u) : 0u;

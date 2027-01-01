@@ -56,7 +56,6 @@ WEIGHT_FORMAT_ALLOWLIST_PATTERNS = (
     "ggml_dequant.h",
     "ggml_dequant.cpp",
     "fitq_store.h",
-    "fitq_store.cpp",
     "*_safetensors.h",
     "*_safetensors.cpp",
     "quant_format.h",
@@ -298,7 +297,8 @@ def is_weight_format_allowed(relpath: str) -> bool:
 
 def check_loader_internal_header_isolation(root: pathlib.Path) -> list[str]:
     """Rule 4 incoming boundary check: block cross-module includes of
-    src/formats/{gguf,hf_config,fitq}/** headers from outside their owning directories."""
+    src/formats/{gguf,hf_config,fitq}/** and src/quant/internal/* headers from outside
+    their owning compilation units."""
     errs: list[str] = []
     source_exts = {".h", ".hpp", ".c", ".cc", ".cpp", ".m", ".mm"}
     dir_boundaries = (
@@ -318,10 +318,19 @@ def check_loader_internal_header_isolation(root: pathlib.Path) -> list[str]:
             continue
         for path in sorted(p for p in tpath.rglob("*") if p.is_file() and p.suffix in source_exts):
             rel = path.relative_to(root).as_posix()
+            parts = pathlib.PurePosixPath(rel).parts
             forbidden: list[str] = []
             for own_prefix, patterns in dir_boundaries:
                 if not rel.startswith(own_prefix):
                     forbidden.extend(patterns)
+            is_quant_internal_owner = (
+                (len(parts) == 4 and parts[:3] == ("src", "quant", "internal") and path.suffix in (".h", ".hpp"))
+                or (len(parts) == 3 and parts[:2] == ("src", "quant") and path.suffix == ".cpp")
+            )
+            if not is_quant_internal_owner:
+                forbidden.extend(["quant/internal/*", "quant_format_internal.h"])
+                if len(parts) == 3 and parts[:2] == ("src", "quant") and path.suffix in (".h", ".hpp"):
+                    forbidden.append("internal/*")
             if forbidden:
                 errs.extend(
                     check_forbidden_includes(
@@ -1046,6 +1055,7 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
     fixed_include_rules = {
         "src/formats/gguf.h": (["safetensors_hf.h", "*_safetensors.h", "fitq_store.h"], set()),
         "src/formats/hf_config.h": (["gguf.h", "safetensors_hf.h", "*_safetensors.h", "fitq_store.h"], set()),
+        "src/formats/fitq_store.h": (["gguf.h", "safetensors_hf.h", "*_safetensors.h"], set()),
         "src/formats/safetensors_hf.h": (["gguf.h", "*_safetensors.h", "fitq_store.h"], set()),
         "src/formats/safetensors_hf.cpp": (["gguf.h", "*_safetensors.h", "fitq_store.h"], set()),
     }
@@ -1054,18 +1064,6 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
         if src:
             errors.extend(check_forbidden_includes(rel, src, forbidden, allow))
     errors.extend(check_loader_dir_isolation(root))
-
-    for rel in ("src/formats/fitq_store.h", "src/formats/fitq_store.cpp"):
-        p = root / rel
-        if p.is_file():
-            errors.extend(
-                check_forbidden_includes(
-                    rel,
-                    p.read_text(encoding="utf-8"),
-                    ["gguf.h", "safetensors_hf.h", "*_safetensors.h"],
-                    allow=set(),
-                )
-            )
 
     formats_dir = root / "src/formats"
     if formats_dir.is_dir():
@@ -1176,6 +1174,7 @@ def run_self_tests() -> None:
     assert is_weight_format_allowed("src/formats/gguf/internal/gguf_internal.h")
     assert not is_weight_format_allowed("src/formats/gguf/sub/extra.cpp")
     assert is_weight_format_allowed("src/formats/fitq_store.h")
+    assert not is_weight_format_allowed("src/formats/fitq_store.cpp")
     assert is_weight_format_allowed("src/formats/fitq/fitq_header_verify.cpp")
     assert is_weight_format_allowed("src/formats/fitq/internal/fitq_store_internal.h")
     assert not is_weight_format_allowed("src/formats/fitq/sub/extra.cpp")
@@ -1385,6 +1384,8 @@ def run_self_tests() -> None:
             "src/formats/hf_config/arch.cpp": '#include "formats/hf_config/internal/hf_config_internal.h"\n',
             "src/formats/fitq/internal/fitq_store_internal.h": '#include "formats/fitq_store.h"\n',
             "src/formats/fitq/fitq_header_verify.cpp": '#include "formats/fitq/internal/fitq_store_internal.h"\n',
+            "src/quant/internal/quant_format_internal.h": '#include "quant/quant_format.h"\n',
+            "src/quant/quant_ggml.cpp": '#include "quant/internal/quant_format_internal.h"\n',
         }
         _write_tree(root, good_dirs)
         assert check_loader_dir_isolation(root) == []
@@ -1439,6 +1440,10 @@ def run_self_tests() -> None:
             ("src/formats/fitq_store.h", '#include "formats/fitq/internal/fitq_store_internal.h"\n'),
             ("src/formats/hf_config/bad_fitq_rel.cpp", '#include "../fitq/internal/other.h"\n'),
             ("apps/cinder/bad_fitq_app.cpp", '#include "formats/fitq/internal/fitq_store_internal.h"\n'),
+            ("src/quant/quant_format.h", '#include "quant/internal/quant_format_internal.h"\n'),
+            ("src/quant/quant_format.h", '#include "internal/quant_format_internal.h"\n'),
+            ("src/formats/model_store.cpp", '#include "quant/internal/quant_format_internal.h"\n'),
+            ("apps/cinder/bad_quant_app.cpp", '#include "quant/internal/quant_format_internal.h"\n'),
         ):
             bad_path = root / bad_rel
             bad_path.parent.mkdir(parents=True, exist_ok=True)

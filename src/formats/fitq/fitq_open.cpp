@@ -152,8 +152,8 @@ int FitqStore::load_model_config(OpenCtx &ctx, std::string *err)
 	const auto cfg_sf = source_files_.find("config.json");
 	const uint64_t cfg_cap =
 		(cfg_sf != source_files_.end())
-	                ? std::min<uint64_t>(cfg_sf->second.bytes, kMaxFitqHeaderBytes)
-	                : kMaxFitqHeaderBytes;
+			? std::min<uint64_t>(cfg_sf->second.bytes, kMaxFitqHeaderBytes)
+			: kMaxFitqHeaderBytes;
 	int rrc = fitq_detail::read_fitq_sidecar_file(cfg_path, cfg_cap, cfg_exists, cfg_raw, err);
 	if (rrc != 0)
 		return rrc;

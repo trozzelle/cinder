@@ -311,8 +311,8 @@ int FitqStore::parse_exact_tensor_record(OpenCtx &ctx, const std::string &rname,
 			const bool inserted =
 				is_ple_off ? ctx.ple_off_by_layer.emplace(pl_layer, std::move(vals))
 						     .second
-				           : ctx.ple_vsz_by_layer.emplace(pl_layer, std::move(vals))
-				                     .second;
+					   : ctx.ple_vsz_by_layer.emplace(pl_layer, std::move(vals))
+						     .second;
 			if (!inserted) {
 				set_err(err, "duplicate PLE head table_const in '" + rname + "'");
 				return -EINVAL;

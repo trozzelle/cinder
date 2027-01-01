@@ -162,8 +162,8 @@ int gather_ple_ngram_embeddings_table(const ModelConfig &cfg, const std::vector<
 				for (uint32_t j = 0u; j < n; j++) {
 					const uint64_t mult_j =
 						(m_base + j < cfg.ple_layer_multipliers.size())
-					                ? cfg.ple_layer_multipliers[m_base + j]
-					                : 1u;
+							? cfg.ple_layer_multipliers[m_base + j]
+							: 1u;
 					mixed ^= static_cast<uint64_t>(
 							 static_cast<int64_t>(ctx[j])) *
 					         mult_j;
