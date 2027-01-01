@@ -707,6 +707,14 @@ const char *lora_target_name(LoraTarget target)
 		return "ssm_out";
 	case LoraTarget::LmHead:
 		return "lm_head";
+	case LoraTarget::AttnQkvz:
+		return "attn_qkvz";
+	case LoraTarget::SsmBa:
+		return "ssm_ba";
+	case LoraTarget::SsmBeta:
+		return "ssm_beta";
+	case LoraTarget::SsmAlpha:
+		return "ssm_alpha";
 	case LoraTarget::Unknown:
 		break;
 	}
@@ -762,6 +770,14 @@ LoraSlotKey lora_slot_key_from_canonical(std::string_view canon_name)
 		t = LoraTarget::FfnGateUp;
 	else if (sub == "ssm_out.weight")
 		t = LoraTarget::SsmOut;
+	else if (sub == "attn_qkvz.weight")
+		t = LoraTarget::AttnQkvz;
+	else if (sub == "ssm_ba.weight")
+		t = LoraTarget::SsmBa;
+	else if (sub == "ssm_beta.weight")
+		t = LoraTarget::SsmBeta;
+	else if (sub == "ssm_alpha.weight")
+		t = LoraTarget::SsmAlpha;
 	if (t == LoraTarget::Unknown)
 		return LoraSlotKey{};
 	return LoraSlotKey{static_cast<int32_t>(layer), t};
@@ -775,95 +791,6 @@ const LoraTensor *LoraAdapter::find_tensor(LoraSlotKey key) const
 	if (it != tensors.end() && it->key == key)
 		return &(*it);
 	return nullptr;
-}
-
-bool resolve_lora_target_for_model(const LoraTensor &t, const ModelConfig &cfg,
-                                   bool layer_has_fused_qkv, bool layer_has_fused_gate_up,
-                                   ResolvedLoraTarget &out, std::string *err,
-                                   bool layer_has_fused_qkvz)
-{
-	out = ResolvedLoraTarget{};
-	if (!t.key.valid()) {
-		set_err(err, "invalid LoRA tensor key");
-		return false;
-	}
-	if (t.key.layer_idx >= 0 && static_cast<uint32_t>(t.key.layer_idx) >= cfg.n_layers) {
-		set_err(err, "LoRA layer index out of bounds");
-		return false;
-	}
-
-	if (layer_has_fused_qkv &&
-	    (t.key.target == LoraTarget::AttnQ || t.key.target == LoraTarget::AttnK ||
-	     t.key.target == LoraTarget::AttnV)) {
-		const uint32_t q_dim = cfg.n_heads * cfg.head_dim;
-		const uint32_t kv_dim = cfg.n_kv_heads * cfg.head_dim;
-		out.base_key = LoraSlotKey{t.key.layer_idx, LoraTarget::AttnQkv};
-		if (t.key.target == LoraTarget::AttnQ) {
-			if (t.out_dim != q_dim) {
-				set_err(err, "LoRA attn_q out_dim mismatch against fused attn_qkv");
-				return false;
-			}
-			out.out_offset = 0u;
-		} else if (t.key.target == LoraTarget::AttnK) {
-			if (t.out_dim != kv_dim) {
-				set_err(err, "LoRA attn_k out_dim mismatch against fused attn_qkv");
-				return false;
-			}
-			out.out_offset = q_dim;
-		} else {
-			if (t.out_dim != kv_dim) {
-				set_err(err, "LoRA attn_v out_dim mismatch against fused attn_qkv");
-				return false;
-			}
-			out.out_offset = q_dim + kv_dim;
-		}
-		out.out_dim = t.out_dim;
-		return true;
-	}
-
-	if (layer_has_fused_qkvz &&
-	    (t.key.target == LoraTarget::AttnQkv || t.key.target == LoraTarget::AttnGate)) {
-		const uint32_t qkv_dim = cfg.ssm_qkv_dim;
-		const uint32_t inner_dim = cfg.ssm_inner_dim;
-		out.base_key = LoraSlotKey{t.key.layer_idx, LoraTarget::AttnQkv};
-		if (t.key.target == LoraTarget::AttnQkv) {
-			if (t.out_dim != qkv_dim) {
-				set_err(err,
-				        "LoRA attn_qkv out_dim mismatch against fused attn_qkvz");
-				return false;
-			}
-			out.out_offset = 0u;
-		} else {
-			if (t.out_dim != inner_dim) {
-				set_err(err,
-				        "LoRA attn_gate out_dim mismatch against fused attn_qkvz");
-				return false;
-			}
-			out.out_offset = qkv_dim;
-		}
-		out.out_dim = t.out_dim;
-		return true;
-	}
-
-	if (layer_has_fused_gate_up &&
-	    (t.key.target == LoraTarget::FfnGate || t.key.target == LoraTarget::FfnUp)) {
-
-		const uint32_t d_ff = cfg.d_ff;
-		if (t.out_dim != d_ff) {
-			set_err(err,
-			        "LoRA ffn_gate/ffn_up out_dim mismatch against fused ffn_gate_up");
-			return false;
-		}
-		out.base_key = LoraSlotKey{t.key.layer_idx, LoraTarget::FfnGateUp};
-		out.out_offset = (t.key.target == LoraTarget::FfnGate) ? 0u : d_ff;
-		out.out_dim = d_ff;
-		return true;
-	}
-
-	out.base_key = t.key;
-	out.out_offset = 0u;
-	out.out_dim = t.out_dim;
-	return true;
 }
 
 int load_lora_adapter(const std::string &path, const ModelConfig *cfg, LoraAdapter &out,

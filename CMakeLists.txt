@@ -89,7 +89,7 @@ add_library(cinder_formats STATIC
   src/formats/eagle3_model.cpp src/formats/encoder_model.cpp
   src/formats/exl3_safetensors.cpp src/formats/fp4_safetensors.cpp
   src/formats/fp8_safetensors.cpp src/formats/gguf_writer.cpp
-  src/formats/lora.cpp src/formats/mlx_safetensors.cpp
+  src/formats/lora.cpp src/formats/lora_bind.cpp src/formats/mlx_safetensors.cpp
   src/formats/model_store.cpp
   src/formats/safetensors_hf.cpp src/formats/weight_materializer.cpp
   ${CINDER_DFLASH2_SRCS}

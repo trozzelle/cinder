@@ -48,6 +48,10 @@ enum class LoraTarget : uint8_t {
 	FfnGateUp = 14,
 	SsmOut = 15,
 	LmHead = 16,
+	AttnQkvz = 17,
+	SsmBa = 18,
+	SsmBeta = 19,
+	SsmAlpha = 20,
 };
 
 const char *lora_target_name(LoraTarget target);

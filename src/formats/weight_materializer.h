@@ -31,6 +31,17 @@ int load_f32_1d(const ModelStore &store, const std::string &name, size_t expecte
 int load_f32_2d(const ModelStore &store, const std::string &name, size_t expected_rows,
                 size_t expected_cols, std::vector<float> &out, std::string *err = nullptr);
 
+/*
+ * Materialize one expert's 1D F32/F16/BF16 bias or scale vector [n_elems] as FP32
+ * via ModelStore::materialize_bundle() (ADR 0002 compliant; never calls materialize_tensor()).
+ */
+int load_expert_vec_f32(const ModelStore &store, const TensorView &tv, uint32_t expert_id,
+                        uint32_t n_elems, std::vector<std::vector<uint8_t>> &plane_scratch,
+                        std::vector<float> &out, std::string *err = nullptr);
+
+int load_expert_vec_f32(const ModelStore &store, const TensorView &tv, uint32_t expert_id,
+                        uint32_t n_elems, std::vector<float> &out, std::string *err = nullptr);
+
 const SafetensorsRawTensor *
 find_safetensor_alias(const std::unordered_map<std::string, SafetensorsRawTensor> &raw,
                       const std::string &stem);
