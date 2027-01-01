@@ -325,25 +325,6 @@ inline int validate_state_snapshot_header(
 	return 0;
 }
 
-/*
- * Materialize a TensorView through an optional ModelStore into `scratch`,
- * or return the raw view bytes directly when `store` is null.
- */
-inline int materialize_tensor_view(const ModelStore *store,
-				   const TensorView &tv,
-				   std::vector<uint8_t> &scratch,
-				   const uint8_t **out_ptr,
-				   size_t *out_bytes)
-{
-	if (!out_ptr || !out_bytes)
-		return -EINVAL;
-	*out_ptr   = tv.data;
-	*out_bytes = tv.nbytes;
-	if (store)
-		return store->materialize_tensor(tv, scratch, out_ptr, out_bytes, nullptr);
-	return 0;
-}
-
 /* Below this many tokens, decode-shaped batches stay on the GEMV / scalar paths. */
 inline constexpr uint32_t kWmmaMinTokens     = 8u;
 inline constexpr uint32_t kMoeGroupMinTokens = 8u;

@@ -425,9 +425,6 @@ int resolve_model_weights(const ModelStore &store,
 			  const WeightLoadPlan &plan,
 			  ModelWeightManifest &out);
 
-/* Shared zero-copy matrix row slice helper for already-materialized TensorViews. */
-TensorView slice_matrix_rows(const TensorView &mat, uint64_t row_off, uint64_t n_rows);
-
 /* Shared ModelStore host F32 / Conv1D readers. */
 int load_tensor_f32_from_store(const ModelStore *store,
 			       const TensorView *tv,

@@ -1190,7 +1190,121 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
     # 7. Shared kernel primitive anti-duplication (metal_common/metal_mma/metal4_mpp, hip_common/hip_wmma).
     errors.extend(check_shared_kernel_primitives(root))
 
+    # 8. Layer 4 reliability seam guards:
+    #    - Ban legacy error-swallowing row/expert slicers (slice_matrix_rows / expert_slice_2d) in src/
+    #    - Ban 1-plane materialize_tensor() across 100% of src/backend/ and src/modalities/
+    #    - Isolate hf_reconcile_model_config() to safetensors_hf.cpp, src/formats/hf_config/, src/formats/fitq/
+    #    - Ban -ENOTSUP stub-only encode_embed/launch_embed callbacks in src/backend/{metal,hip}/quant/
+    errors.extend(check_reliability_seams(root))
+
     return errors
+
+
+def check_no_legacy_slice_helpers(root: pathlib.Path) -> list[str]:
+    errs: list[str] = []
+    pat = re.compile(r"\b(?:slice_matrix_rows|expert_slice_2d)\s*\(")
+    src_dir = root / "src"
+    if not src_dir.is_dir():
+        return errs
+    for path in sorted(src_dir.rglob("*")):
+        if not path.is_file() or path.suffix not in (".h", ".hpp", ".c", ".cc", ".cpp", ".m", ".mm"):
+            continue
+        rel = path.relative_to(root).as_posix()
+        code = strip_c_comments(path.read_text(encoding="utf-8"))
+        for ln, txt in find_line_matches(code, pat):
+            errs.append(f"{rel}:{ln}: forbidden legacy error-swallowing slice helper: {txt}")
+    return errs
+
+
+def check_no_backend_materialize_tensor(root: pathlib.Path) -> list[str]:
+    errs: list[str] = []
+    pat = re.compile(r"\bmaterialize_tensor\s*\(")
+    for sub in ("src/backend", "src/modalities"):
+        dpath = root / sub
+        if not dpath.is_dir():
+            continue
+        for path in sorted(dpath.rglob("*")):
+            if not path.is_file() or path.suffix not in (".h", ".hpp", ".c", ".cc", ".cpp", ".m", ".mm"):
+                continue
+            rel = path.relative_to(root).as_posix()
+            code = strip_c_comments(path.read_text(encoding="utf-8"))
+            for ln, txt in find_line_matches(code, pat):
+                errs.append(
+                    f"{rel}:{ln}: forbidden 1-plane materialize_tensor() in backend/modality "
+                    f"(use materialize_bundle() / load_expert_vec_f32()): {txt}"
+                )
+    return errs
+
+
+def check_hf_reconcile_isolation(root: pathlib.Path) -> list[str]:
+    errs: list[str] = []
+    pat = re.compile(r"\bhf_reconcile_model_config\s*\(")
+    src_dir = root / "src"
+    if not src_dir.is_dir():
+        return errs
+    for path in sorted(src_dir.rglob("*")):
+        if not path.is_file() or path.suffix not in (".h", ".hpp", ".c", ".cc", ".cpp", ".m", ".mm"):
+            continue
+        rel = path.relative_to(root).as_posix()
+        if (
+            rel in ("src/formats/safetensors_hf.cpp", "src/formats/hf_config.h")
+            or rel.startswith("src/formats/hf_config/")
+            or rel.startswith("src/formats/fitq/")
+        ):
+            continue
+        code = strip_c_comments(path.read_text(encoding="utf-8"))
+        for ln, txt in find_line_matches(code, pat):
+            errs.append(
+                f"{rel}:{ln}: hf_reconcile_model_config() is restricted to "
+                f"safetensors_hf.cpp, src/formats/hf_config/, and src/formats/fitq/: {txt}"
+            )
+    return errs
+
+
+def check_no_stub_gpu_embed_ops(root: pathlib.Path) -> list[str]:
+    errs: list[str] = []
+    fn_pat = re.compile(r"\b([A-Za-z_]\w*(?:encode_embed|launch_embed))\s*\(")
+    ret_pat = re.compile(r"\breturn\b([^;]*);")
+    for sub in ("src/backend/metal/quant", "src/backend/hip/quant"):
+        dpath = root / sub
+        if not dpath.is_dir():
+            continue
+        for path in sorted(dpath.iterdir()):
+            if not path.is_file() or path.suffix not in (".cpp", ".mm"):
+                continue
+            if path.name in ("metal_quant_ops.mm", "hip_quant_ops.cpp"):
+                continue
+            rel = path.relative_to(root).as_posix()
+            code = strip_c_comments(path.read_text(encoding="utf-8"))
+            for m in fn_pat.finditer(code):
+                name = m.group(1)
+                paren_end = _skip_balanced(code, m.end() - 1, "(", ")")
+                if paren_end == -1:
+                    continue
+                k = _skip_ws(code, paren_end)
+                if k >= len(code) or code[k] != "{":
+                    continue
+                body_end = _skip_balanced(code, k, "{", "}")
+                if body_end == -1:
+                    continue
+                body = code[k + 1 : body_end - 1]
+                returns = [rm.group(1).strip() for rm in ret_pat.finditer(body)]
+                if returns and all(r == "-ENOTSUP" for r in returns):
+                    ln = code[: m.start()].count("\n") + 1
+                    errs.append(
+                        f"{rel}:{ln}: stub-only -ENOTSUP {name}() forbidden "
+                        f"(set ops callback to nullptr for upfront admission)"
+                    )
+    return errs
+
+
+def check_reliability_seams(root: pathlib.Path) -> list[str]:
+    errs: list[str] = []
+    errs.extend(check_no_legacy_slice_helpers(root))
+    errs.extend(check_no_backend_materialize_tensor(root))
+    errs.extend(check_hf_reconcile_isolation(root))
+    errs.extend(check_no_stub_gpu_embed_ops(root))
+    return errs
 
 
 def run_self_tests() -> None:
@@ -1879,6 +1993,73 @@ def run_cuda_self_tests() -> None:
     bad_shfl[K + "hip/quant/quant_ggml.hip"] = "void f(float v) { v = __shfl_sync(0xffffffffu, v, 0, 32);\nv = __shfl_up_sync(0xffffffffu, v, 1, 32); }\n"
     errs = run_cuda_tree(bad_shfl)
     assert len(errs) == 2 and all("raw wave shuffle forbidden" in e for e in errs), errs
+
+    # 8. Layer 4 reliability seam guards (legacy slicers, backend materialize_tensor,
+    #    hf_reconcile_model_config isolation, and -ENOTSUP stub GPU embed ops).
+    with tempfile.TemporaryDirectory() as td:
+        rroot = pathlib.Path(td)
+        _write_tree(
+            rroot,
+            {
+                "src/formats/safetensors_hf.cpp": "void ok() { hf_reconcile_model_config(a, b); }\n",
+                "src/formats/hf_config.h": "void hf_reconcile_model_config(int a, int b);\n",
+                "src/formats/hf_config/reconcile.cpp": "void hf_reconcile_model_config(int a, int b) {}\n",
+                "src/formats/fitq/fitq_open.cpp": "void f() { hf_reconcile_model_config(a, b); }\n",
+                "src/backend/cpu/ok.cpp": "// slice_matrix_rows(x) expert_slice_2d(y) materialize_tensor(z)\nvoid ok() {}\n",
+                "src/backend/metal/quant/metal_quant_fitq.mm": (
+                    "int fitq_mtl_encode_embed(int k) {\n"
+                    "  if (k == 0) return -ENOTSUP;\n"
+                    "  return 0;\n"
+                    "}\n"
+                ),
+                "src/backend/hip/quant/hip_quant_ops.cpp": (
+                    "int HipQuantRegistry::launch_embed() { return -ENOTSUP; }\n"
+                ),
+            },
+        )
+        assert check_reliability_seams(rroot) == []
+
+        (rroot / "src/backend/cpu/bad_slice.cpp").write_text(
+            "void f() { slice_matrix_rows(a, 0, 1); expert_slice_2d(b, 0); }\n",
+            encoding="utf-8",
+        )
+        errs = check_no_legacy_slice_helpers(rroot)
+        assert len(errs) == 1 and "bad_slice.cpp" in errs[0], errs
+        (rroot / "src/backend/cpu/bad_slice.cpp").unlink()
+
+        (rroot / "src/backend/hip/bad_mat.cpp").parent.mkdir(parents=True, exist_ok=True)
+        (rroot / "src/backend/hip/bad_mat.cpp").write_text(
+            "int f() { return store->materialize_tensor(tv, sc, &p, &n); }\n",
+            encoding="utf-8",
+        )
+        (rroot / "src/modalities/bad_mod.cpp").parent.mkdir(parents=True, exist_ok=True)
+        (rroot / "src/modalities/bad_mod.cpp").write_text(
+            "int g() { return store->materialize_tensor(tv, sc, &p, &n); }\n",
+            encoding="utf-8",
+        )
+        errs = check_no_backend_materialize_tensor(rroot)
+        assert len(errs) == 2 and any("bad_mat.cpp" in e for e in errs) and any("bad_mod.cpp" in e for e in errs), errs
+        (rroot / "src/backend/hip/bad_mat.cpp").unlink()
+        (rroot / "src/modalities/bad_mod.cpp").unlink()
+
+        (rroot / "src/formats/mlx_safetensors.cpp").write_text(
+            "void h() { hf_reconcile_model_config(a, b); }\n",
+            encoding="utf-8",
+        )
+        errs = check_hf_reconcile_isolation(rroot)
+        assert len(errs) == 1 and "mlx_safetensors.cpp" in errs[0], errs
+        (rroot / "src/formats/mlx_safetensors.cpp").unlink()
+
+        (rroot / "src/backend/metal/quant/metal_quant_exl3.mm").write_text(
+            "int exl3_mtl_encode_embed(int a) { (void)a; return -ENOTSUP; }\n",
+            encoding="utf-8",
+        )
+        (rroot / "src/backend/hip/quant/hip_quant_awq.cpp").write_text(
+            "int awq_hip_launch_embed(int a) { return -ENOTSUP; }\n",
+            encoding="utf-8",
+        )
+        errs = check_no_stub_gpu_embed_ops(rroot)
+        assert len(errs) == 2 and any("metal_quant_exl3.mm" in e for e in errs) and any("hip_quant_awq.cpp" in e for e in errs), errs
 
 
 if SELF_TEST:

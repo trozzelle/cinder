@@ -1255,9 +1255,9 @@ void test_format_seam_zero_copy_bundle_and_factory()
 			CHECK(slice_weight_expert_2d(aliased_e, 1u, 2u, 4u, aliased_e) == 0 &&
 			      aliased_e.ndims == 2u && aliased_e.dims[1] == 4u,
 			      "aliased slice_weight_expert_2d must succeed");
-			TensorView oob_slice = slice_matrix_rows(*qv, R + 1u, 1u);
-			CHECK(oob_slice.data == nullptr && oob_slice.nbytes == 0u,
-			      "OOB slice_matrix_rows must return empty TensorView");
+			TensorView oob_slice{};
+			CHECK(slice_weight_rows(*qv, R + 1u, 1u, oob_slice) == -EINVAL,
+			      "OOB slice_weight_rows must fail with -EINVAL");
 
 			/* Format-aware load_tensor_f32_from_store on 2D MlxAffine weight */
 			std::vector<uint8_t> tmp_sc;

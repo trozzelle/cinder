@@ -22,14 +22,6 @@ namespace cinder
 {
 using namespace cinder::manifest_detail;
 
-TensorView slice_matrix_rows(const TensorView &mat, uint64_t row_off, uint64_t n_rows)
-{
-	TensorView sub{};
-	if (slice_weight_rows(mat, row_off, n_rows, sub) == 0)
-		return sub;
-	return TensorView{};
-}
-
 int load_tensor_f32_from_store(const ModelStore *store, const TensorView *tv,
                                std::vector<uint8_t> &scratch, std::vector<float> &out)
 {
