@@ -42,10 +42,13 @@ add_library(cinder_public_headers INTERFACE)
 target_include_directories(cinder_public_headers INTERFACE "${CMAKE_SOURCE_DIR}/include")
 
 # L0: src/base
+include(src/base/http_transport/sources.cmake)
+include(src/base/log/sources.cmake)
+include(src/base/net_socket/sources.cmake)
 add_library(cinder_base STATIC
   src/base/audio_encode_pcm.cpp src/base/gpu_watchdog.cpp src/base/http_multipart.cpp
-  src/base/http_transport.cpp src/base/json.cpp src/base/keep_awake.cpp
-  src/base/log.cpp src/base/net_socket.cpp src/base/ollama_protocol.cpp
+  ${CINDER_HTTP_TRANSPORT_SRCS} src/base/json.cpp src/base/keep_awake.cpp
+  ${CINDER_LOG_SRCS} ${CINDER_NET_SOCKET_SRCS} src/base/ollama_protocol.cpp
 )
 target_include_directories(cinder_base PUBLIC "${CMAKE_SOURCE_DIR}/src")
 target_link_libraries(cinder_base PUBLIC cinder_common_cxx cinder_public_headers Threads::Threads)

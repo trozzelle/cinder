@@ -7,7 +7,7 @@
 #   1. Zero thread_local CORS/reply globals in src/server/**/*.{h,cpp} / scope_server.cpp.
 #   2. Single HttpTransport owner for HTTP/auth/CORS/chunked primitives.
 #   3. Transitive zero-GPU isolation of engine_options.h / src/core/engine_options/
-#      and http_transport.{h,cpp}, plus zero duplicate option-schema helpers/casts.
+#      and http_transport.h / src/base/http_transport/, plus zero duplicate option-schema helpers/casts.
 #   4. Zero mirrored router drafter sizing helpers in cinder_device_pool.cpp / src/cli/device_pool/.
 #
 # Pass --self-test to also run built-in positive/negative self-checks.
@@ -448,7 +448,11 @@ def check_no_duplicate_http_transport(
 
     for p in sorted(set(files)):
         rel = p.relative_to(root).as_posix()
-        if rel in ("src/base/http_transport.h", "src/base/http_transport.cpp") or rel in allowlist:
+        if (
+            rel == "src/base/http_transport.h"
+            or rel.startswith("src/base/http_transport/")
+            or rel in allowlist
+        ):
             continue
         src = p.read_text(encoding="utf-8")
         code = strip_c_comments(src)
@@ -457,11 +461,11 @@ def check_no_duplicate_http_transport(
                 if _is_scope_forwarding_wrapper(rel, name, body):
                     continue
                 errs.append(
-                    f"{rel}:{ln}: duplicate HTTP/auth/CORS definition '{name}' outside src/base/http_transport.{{h,cpp}}"
+                    f"{rel}:{ln}: duplicate HTTP/auth/CORS definition '{name}' outside src/base/http_transport{{.h,/}}"
                 )
         for ln, txt in find_line_matches(code, class_pat):
             errs.append(
-                f"{rel}:{ln}: duplicate IncrementalChunkDecoder definition outside src/base/http_transport.{{h,cpp}}: {txt}"
+                f"{rel}:{ln}: duplicate IncrementalChunkDecoder definition outside src/base/http_transport{{.h,/}}: {txt}"
             )
     return errs
 
@@ -1041,9 +1045,13 @@ def _zero_gpu_entries(root: pathlib.Path) -> tuple[str, ...]:
         (
             "src/fit/cli_options.h",
             "src/base/http_transport.h",
-            "src/base/http_transport.cpp",
         )
     )
+    http_dir = root / "src/base/http_transport"
+    if http_dir.is_dir():
+        for p in sorted(http_dir.rglob("*")):
+            if p.is_file() and p.suffix in (".h", ".hpp", ".c", ".cc", ".cpp", ".m", ".mm"):
+                entries.append(p.relative_to(root).as_posix())
     return tuple(entries)
 
 
@@ -1051,7 +1059,10 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
     errors: list[str] = []
     for req in (
         "src/base/http_transport.h",
-        "src/base/http_transport.cpp",
+        "src/base/http_transport/http_wire_parse.cpp",
+        "src/base/http_transport/http_framing_sse.cpp",
+        "src/base/http_transport/http_wire_send.cpp",
+        "src/base/http_transport/http_security.cpp",
         "src/core/engine_options.h",
         "src/core/engine_options/option_specs.cpp",
     ):
@@ -1100,7 +1111,17 @@ def run_self_tests() -> None:
     base = {
         "src/base/net_socket.h": "#pragma once\n#include <string>\n",
         "src/base/http_transport.h": '#pragma once\n#include "base/net_socket.h"\n',
-        "src/base/http_transport.cpp": '#include "base/http_transport.h"\n',
+        "src/base/http_transport/internal/http_transport_internal.h": (
+            '#pragma once\n#include "base/http_transport.h"\n'
+        ),
+        "src/base/http_transport/http_wire_parse.cpp": (
+            '#include "base/http_transport.h"\n'
+            '#include "base/http_transport/internal/http_transport_internal.h"\n'
+        ),
+        "src/base/http_transport/http_security.cpp": (
+            '#include "base/http_transport.h"\n'
+            '#include "base/http_transport/internal/http_transport_internal.h"\n'
+        ),
         "src/core/kv_types.h": "#pragma once\n#include <cstdint>\n",
         "src/core/engine_options.h": '#pragma once\n#include "core/kv_types.h"\n',
         "src/core/engine_options/option_specs.cpp": real_rows_sample,
@@ -1545,6 +1566,43 @@ def run_self_tests() -> None:
         )
     )
     assert len(errs) == 1 and "src/core/engine_options.cpp" in errs[0] and "exceeds limit (6)" in errs[0], errs
+
+    # Split src/base/http_transport/ negative checks (duplicates + transitive zero-GPU).
+    errs = check_all(
+        with_file(
+            "src/base/other.cpp",
+            "bool constant_time_equals(std::string_view, std::string_view) { return false; }\n",
+        )
+    )
+    assert len(errs) == 1 and "src/base/other.cpp" in errs[0] and "constant_time_equals" in errs[0], errs
+    errs = check_all(
+        with_file(
+            "src/server/server.cpp",
+            "bool is_loopback_origin(std::string_view) { return false; }\n",
+        )
+    )
+    assert len(errs) == 1 and "src/server/server.cpp" in errs[0] and "is_loopback_origin" in errs[0], errs
+    errs = check_all(
+        with_file(
+            "src/base/http_transport.cpp",
+            "int read_http_request() { return 0; }\n",
+        )
+    )
+    assert len(errs) == 1 and "src/base/http_transport.cpp" in errs[0] and "read_http_request" in errs[0], errs
+    errs = check_all(
+        with_file(
+            "src/base/http_transport/http_wire_parse.cpp",
+            "#include <Metal/Metal.h>\n",
+        )
+    )
+    assert any("http_wire_parse.cpp" in e and "Metal/Metal.h" in e for e in errs), errs
+    errs = check_all(
+        with_file(
+            "src/base/http_transport/http_security.cpp",
+            "#include <macrdna/metal.h>\n",
+        )
+    )
+    assert any("http_security.cpp" in e and "macrdna/metal.h" in e for e in errs), errs
 
 
 if SELF_TEST:
