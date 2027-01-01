@@ -501,15 +501,58 @@ float fp4_dot_row(const WeightBundle &b,
 	return sum;
 }
 
+void fp4_plan_rows(const WeightBundle &src, uint64_t K, uint64_t R, uint64_t row_off,
+                   uint64_t n_rows, WeightSlicePlan &out)
+{
+	out = WeightSlicePlan{};
+	out.status = SlicePlanStatus::HardError;
+	out.err_code = -EINVAL;
+
+	if (src.format != WeightFormat::Fp4 || src.ggml_type != GgmlType::Unknown || K == 0u ||
+	    R == 0u || K > kU32Max || R > kU32Max || n_rows == 0u || row_off > R ||
+	    n_rows > R - row_off)
+		return;
+
+	WeightBundle meta_parent = src;
+	meta_parent.materialized = false;
+	for (uint32_t p = 0u; p < meta_parent.n_planes && p < kMaxWeightPlanes; p++)
+		meta_parent.planes[p].data = nullptr;
+	if (validate_bundle_impl(meta_parent, static_cast<uint32_t>(K), static_cast<uint32_t>(R),
+	                         /*is_expert=*/false, /*expected_experts=*/1u,
+	                         /*scan_values=*/false) != 0)
+		return;
+
+	WeightBundle dst = meta_parent;
+	for (uint32_t p = 0u; p < meta_parent.n_planes; p++) {
+		size_t byte_off = 0u, byte_len = 0u;
+		uint16_t row_phase = 0u;
+		const int s_rc = weight_plane_row_slice_span(
+			meta_parent.planes[p], R, row_off, n_rows, byte_off, byte_len, &row_phase);
+		if (s_rc == -ENOTSUP) {
+			out.status = SlicePlanStatus::Unsliceable;
+			out.err_code = -ENOTSUP;
+			return;
+		}
+		if (s_rc != 0)
+			return;
+		out.spans[p] = {static_cast<uint8_t>(p), byte_off, byte_len, row_phase};
+		dst.planes[p].data = nullptr;
+		dst.planes[p].nbytes = byte_len;
+		dst.planes[p].expert_stride = 0u;
+		dst.planes[p].tile_row_phase = row_phase;
+	}
+	out.status = SlicePlanStatus::Ready;
+	out.err_code = 0;
+	out.K = K;
+	out.R = n_rows;
+	out.out_meta = dst;
+}
+
 const QuantCpuOps kFp4CpuOps = {
-	WeightFormat::Fp4,
-	"fp4",
-	&fp4_validate_matrix,
-	&fp4_validate_expert,
-	&fp4_slice_rows,
-	&fp4_slice_expert,
-	&fp4_dequant_row,
-	&fp4_dot_row,
+	WeightFormat::Fp4,    "fp4",           &fp4_validate_matrix,
+	&fp4_validate_expert, &fp4_slice_rows, &fp4_slice_expert,
+	&fp4_dequant_row,     &fp4_dot_row,    nullptr,
+	&fp4_plan_rows,
 };
 
 } /* namespace */

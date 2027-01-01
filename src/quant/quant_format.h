@@ -9,6 +9,7 @@
 #define CINDER_ENGINE_QUANT_FORMAT_H
 
 #include "core/model_config.h"
+#include "quant/quant_slice_plan.h"
 
 #include <cstdint>
 #include <cstring>
@@ -60,10 +61,17 @@ struct QuantCpuOps {
 
 	int (*unwrap_expert)(const WeightBundle &storage_1exp, uint64_t K, uint64_t R,
 	                     WeightBundle &out_2d) = nullptr;
+
+	void (*plan_rows)(const WeightBundle &src, uint64_t K, uint64_t R, uint64_t row_off,
+	                  uint64_t n_rows, WeightSlicePlan &out) = nullptr;
 };
 
-/* Lookup a registered CPU format handler (built-ins: GgmlBlock, MlxAffine, Fp8Block2D, Exl3, Fp4, Fitq). */
+/* Lookup a registered CPU format handler (built-ins: GgmlBlock, MlxAffine, Fp8Block2D, Exl3, Fp4, Fitq, AwqGptq). */
 const QuantCpuOps *find_quant_cpu_ops(WeightFormat fmt);
+
+/* Enumerate the built-in QuantCpuOps handlers [0, builtin_quant_cpu_ops_count()). */
+size_t builtin_quant_cpu_ops_count();
+const QuantCpuOps *builtin_quant_cpu_ops(size_t index);
 
 /*
  * Register an additional format handler (stored by value inside the registry;
@@ -218,16 +226,11 @@ int validate_weight_expert(const TensorView *tv,
 			   uint64_t expected_experts);
 
 /* Format-dispatched zero-copy row slicing and 3D expert 2D slicing. */
-int slice_weight_rows(const TensorView &mat,
-		      uint64_t row_off,
-		      uint64_t n_rows,
-		      TensorView &out);
+[[nodiscard]] int slice_weight_rows(const TensorView &mat, uint64_t row_off, uint64_t n_rows,
+                                    TensorView &out);
 
-int slice_weight_expert_2d(const TensorView &t3d,
-			   uint32_t expert_idx,
-			   uint64_t row_off,
-			   uint64_t n_rows,
-			   TensorView &out);
+[[nodiscard]] int slice_weight_expert_2d(const TensorView &t3d, uint32_t expert_idx,
+                                         uint64_t row_off, uint64_t n_rows, TensorView &out);
 
 /*
  * Unwrap a materialized 1-expert storage WeightBundle produced by

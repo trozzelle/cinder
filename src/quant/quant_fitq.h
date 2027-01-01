@@ -199,6 +199,9 @@ int fitq_validate_bundle(const WeightBundle &wb, uint32_t K, uint32_t R, bool is
 int fitq_unwrap_expert_compute_bundle(const WeightBundle &storage_1exp, uint64_t K, uint64_t R,
                                       WeightBundle &out_2d);
 
+void fitq_plan_rows(const WeightBundle &src, uint64_t K, uint64_t R, uint64_t row_off,
+                    uint64_t n_rows, WeightSlicePlan &out);
+
 /*
  * Shared host-side FITQ weight geometry and launch-planning primitives consumed
  * identically by Metal (engine/metal_quant_fitq.mm) and HIP (engine/hip_quant_fitq.cpp)

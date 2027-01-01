@@ -314,9 +314,54 @@ float mlx_dot_row(const WeightBundle &b, uint64_t row_idx, const float *x, uint6
 	}
 }
 
+void mlx_plan_rows(const WeightBundle &src, uint64_t K, uint64_t R, uint64_t row_off,
+                   uint64_t n_rows, WeightSlicePlan &out)
+{
+	out = WeightSlicePlan{};
+	out.status = SlicePlanStatus::HardError;
+	out.err_code = -EINVAL;
+
+	if (src.format != WeightFormat::MlxAffine || src.ggml_type != GgmlType::Unknown ||
+	    K == 0u || R == 0u || n_rows == 0u || row_off > R || n_rows > R - row_off)
+		return;
+	WeightBundle meta = src;
+	meta.materialized = false;
+	for (uint32_t p = 0u; p < meta.n_planes && p < kMaxWeightPlanes; p++)
+		meta.planes[p].data = nullptr;
+	if (!mlx_bundle_geometry_valid(meta, K, R, /*require_materialized=*/false))
+		return;
+
+	WeightBundle dst = meta;
+	for (uint32_t p = 0u; p < 3u; p++) {
+		size_t byte_off = 0u, byte_len = 0u;
+		uint16_t row_phase = 0u;
+		const int s_rc = weight_plane_row_slice_span(src.planes[p], R, row_off, n_rows,
+		                                             byte_off, byte_len, &row_phase);
+		if (s_rc == -ENOTSUP) {
+			out.status = SlicePlanStatus::Unsliceable;
+			out.err_code = -ENOTSUP;
+			return;
+		}
+		if (s_rc != 0)
+			return;
+		out.spans[p] = {static_cast<uint8_t>(p), byte_off, byte_len, row_phase};
+		dst.planes[p].data = nullptr;
+		dst.planes[p].nbytes = byte_len;
+		dst.planes[p].expert_stride = 0u;
+		dst.planes[p].tile_row_phase = row_phase;
+	}
+	out.status = SlicePlanStatus::Ready;
+	out.err_code = 0;
+	out.K = K;
+	out.R = n_rows;
+	out.out_meta = dst;
+}
+
 const QuantCpuOps kMlxCpuOps = {
-	WeightFormat::MlxAffine, "mlx_affine",      &mlx_validate_matrix, &mlx_validate_expert,
-	&mlx_slice_rows,         &mlx_slice_expert, &mlx_dequant_row,     &mlx_dot_row,
+	WeightFormat::MlxAffine, "mlx_affine",    &mlx_validate_matrix,
+	&mlx_validate_expert,    &mlx_slice_rows, &mlx_slice_expert,
+	&mlx_dequant_row,        &mlx_dot_row,    nullptr,
+	&mlx_plan_rows,
 };
 
 } /* namespace */

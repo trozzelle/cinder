@@ -50,6 +50,7 @@ cinder_add_test(NAME test_engine_fitq_cold_moe SRCS unit/quant/test_engine_fitq_
 cinder_add_test(NAME test_engine_awq_gptq SRCS unit/quant/test_engine_awq_gptq.cpp LIBS cinder_backend_cpu LABELS cpu)
 cinder_add_test(NAME test_engine_isq SRCS unit/quant/test_engine_isq.cpp LIBS cinder_backend_cpu LABELS cpu)
 cinder_add_test(NAME test_engine_quant_encode SRCS unit/quant/test_engine_quant_encode.cpp LIBS cinder_fit LABELS cpu)
+cinder_add_test(NAME test_weight_slice_plan SRCS unit/quant/test_weight_slice_plan.cpp LIBS cinder_formats LABELS cpu guard)
 cinder_add_test(NAME test_engine_lora SRCS unit/quant/test_engine_lora.cpp LIBS cinder_backend_cpu LABELS cpu)
 cinder_add_test(NAME test_cinder_merge SRCS cli/test_cinder_merge.cpp LIBS cinder_backend_cpu cinder_cli LABELS cpu)
 cinder_add_test(NAME test_cinder_quantize_safetensors SRCS cli/test_cinder_quantize_safetensors.cpp LIBS cinder_backend_cpu cinder_cli LABELS cpu)

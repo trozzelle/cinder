@@ -339,18 +339,17 @@ inline size_t ggml_row_nbytes(GgmlType t, uint64_t ne0)
 inline constexpr uint32_t kMaxWeightPlanes = 4u;
 
 enum class WeightFormat : uint32_t {
-	GgmlBlock =
-		0, /* 1-2 plane 1D GGML block layout (26 types + optional F32 companion .scale plane) */
-	MlxAffine = 1, /* 3-plane native MLX affine: [0]=U32 weight, [1]=scales, [2]=biases */
-	Fp8Block2D =
-		2, /* 2-plane native FP8 E4M3FN: [0]=F8E4M3 weights, [1]=Tiled2D/OutputVec/InputVec float scales */
-	Exl3 = 3, /* 3-plane native EXL3: [0]=I16 trellis OpaqueBlob, [1]=suh InputVec, [2]=svh OutputVec/Tiled2D */
-	Fp4 = 4, /* 2-4 plane native FP4 E2M1 (NVFP4 block-16 F8E4M3 + F32 scales / MXFP4 block-32 E8M0) */
-	Fitq = 5, /* 2-4 plane native FITQ v1.0 (packed/plain8/int8row/packedrow + s_row + opt sign_in/out_signs) */
-	AwqGptq =
-		6, /* 2-4 plane native AutoAWQ (gemm/gemv) & AutoGPTQ/GPTQModel (4/8-bit, opt qzeros & g_idx) */
+	GgmlBlock = 0,  /* 1-2 plane 1D GGML block layout (+ optional .scale plane) */
+	MlxAffine = 1,  /* 3-plane native MLX affine: [0]=U32 weight, [1]=scales, [2]=biases */
+	Fp8Block2D = 2, /* 2-plane native FP8 E4M3FN: [0]=F8E4M3, [1]=float scales */
+	Exl3 = 3,       /* 3-plane native EXL3: [0]=I16 trellis, [1]=suh, [2]=svh */
+	Fp4 = 4,        /* 2-4 plane native FP4 E2M1 (NVFP4 / MXFP4) */
+	Fitq = 5,       /* 2-4 plane native FITQ v1.0 */
+	AwqGptq = 6,    /* 2-4 plane native AutoAWQ (gemm/gemv) & AutoGPTQ/GPTQModel */
 	Unknown = 0xFFFFFFFFu,
 };
+
+inline constexpr uint32_t kKnownWeightFormatCount = 7u;
 
 enum class PlaneDtype : uint8_t {
 	Unknown = 0,

@@ -128,4 +128,90 @@ int fitq_unwrap_expert_compute_bundle(const WeightBundle &storage_1exp, uint64_t
 	return 0;
 }
 
+void fitq_plan_rows(const WeightBundle &src, uint64_t K, uint64_t R, uint64_t row_off,
+                    uint64_t n_rows, WeightSlicePlan &out)
+{
+	out = WeightSlicePlan{};
+	out.status = SlicePlanStatus::HardError;
+	out.err_code = -EINVAL;
+
+	constexpr uint64_t kU32Max = static_cast<uint64_t>(std::numeric_limits<uint32_t>::max());
+	if (src.format != WeightFormat::Fitq || src.ggml_type != GgmlType::Unknown ||
+	    src.group_size != 0u || fitq_is_mixed_expert(src.format_flags) || K == 0u || R == 0u ||
+	    K > kU32Max || R > kU32Max || n_rows == 0u || row_off > R || n_rows > R - row_off)
+		return;
+
+	WeightBundle meta_parent = src;
+	meta_parent.materialized = false;
+	for (uint32_t p = 0u; p < meta_parent.n_planes && p < kMaxWeightPlanes; p++)
+		meta_parent.planes[p].data = nullptr;
+	if (fitq_validate_bundle(meta_parent, static_cast<uint32_t>(K), static_cast<uint32_t>(R),
+	                         false) != 0)
+		return;
+
+	const bool full_range = (row_off == 0u && n_rows == R);
+	const FitqKind kind = fitq_kind_from_flags(src.format_flags);
+	const uint32_t rot_out = fitq_rot_out(src.format_flags);
+	if (!full_range) {
+		if ((kind == FitqKind::Packed || kind == FitqKind::Plain8) &&
+		    ((row_off % kFitqTileDim) != 0u || (n_rows % kFitqTileDim) != 0u)) {
+			out.status = SlicePlanStatus::Unsliceable;
+			out.err_code = -ENOTSUP;
+			return;
+		}
+		if (rot_out > 1u && ((row_off % rot_out) != 0u || (n_rows % rot_out) != 0u)) {
+			out.status = SlicePlanStatus::Unsliceable;
+			out.err_code = -ENOTSUP;
+			return;
+		}
+	}
+
+	WeightBundle dst = meta_parent;
+	for (uint32_t p = 0u; p < src.n_planes; p++) {
+		const WeightPlane &src_pl = src.planes[p];
+		WeightPlane &dst_pl = dst.planes[p];
+		if (src_pl.layout == PlaneLayout::OpaqueBlob) {
+			if (!full_range) {
+				out.status = SlicePlanStatus::Unsliceable;
+				out.err_code = -ENOTSUP;
+				return;
+			}
+			out.spans[p] = {static_cast<uint8_t>(p), 0u, src_pl.nbytes, 0u};
+			dst_pl.data = nullptr;
+			dst_pl.nbytes = src_pl.nbytes;
+			dst_pl.expert_stride = 0u;
+			dst_pl.tile_row_phase = 0u;
+			continue;
+		}
+		size_t byte_off = 0u, byte_len = 0u;
+		uint16_t row_phase = 0u;
+		const int s_rc = weight_plane_row_slice_span(src_pl, R, row_off, n_rows, byte_off,
+		                                             byte_len, &row_phase);
+		if (s_rc == -ENOTSUP) {
+			out.status = SlicePlanStatus::Unsliceable;
+			out.err_code = -ENOTSUP;
+			return;
+		}
+		if (s_rc != 0)
+			return;
+		out.spans[p] = {static_cast<uint8_t>(p), byte_off, byte_len, row_phase};
+		dst_pl.data = nullptr;
+		dst_pl.nbytes = byte_len;
+		dst_pl.expert_stride = 0u;
+		dst_pl.tile_row_phase = row_phase;
+	}
+
+	if (fitq_validate_bundle(dst, static_cast<uint32_t>(K), static_cast<uint32_t>(n_rows),
+	                         false) != 0) {
+		out.status = SlicePlanStatus::Unsliceable;
+		out.err_code = -ENOTSUP;
+		return;
+	}
+	out.status = SlicePlanStatus::Ready;
+	out.err_code = 0;
+	out.K = K;
+	out.R = n_rows;
+	out.out_meta = dst;
+}
+
 } /* namespace cinder */

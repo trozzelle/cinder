@@ -45,22 +45,40 @@ CustomQuantRegistry &custom_registry()
 
 } /* namespace */
 
+size_t builtin_quant_cpu_ops_count()
+{
+	return kKnownWeightFormatCount;
+}
+
+const QuantCpuOps *builtin_quant_cpu_ops(size_t index)
+{
+	switch (index) {
+	case 0u:
+		return &ggml_cpu_ops();
+	case 1u:
+		return &mlx_affine_cpu_ops();
+	case 2u:
+		return &fp8_block2d_cpu_ops();
+	case 3u:
+		return &exl3_cpu_ops();
+	case 4u:
+		return &fp4_cpu_ops();
+	case 5u:
+		return &fitq_cpu_ops();
+	case 6u:
+		return &awq_gptq_cpu_ops();
+	default:
+		return nullptr;
+	}
+}
+
 const QuantCpuOps *find_quant_cpu_ops(WeightFormat fmt)
 {
-	if (fmt == WeightFormat::GgmlBlock)
-		return &ggml_cpu_ops();
-	if (fmt == WeightFormat::MlxAffine)
-		return &mlx_affine_cpu_ops();
-	if (fmt == WeightFormat::Fp8Block2D)
-		return &fp8_block2d_cpu_ops();
-	if (fmt == WeightFormat::Exl3)
-		return &exl3_cpu_ops();
-	if (fmt == WeightFormat::Fp4)
-		return &fp4_cpu_ops();
-	if (fmt == WeightFormat::Fitq)
-		return &fitq_cpu_ops();
-	if (fmt == WeightFormat::AwqGptq)
-		return &awq_gptq_cpu_ops();
+	for (size_t i = 0u; i < builtin_quant_cpu_ops_count(); i++) {
+		const QuantCpuOps *ops = builtin_quant_cpu_ops(i);
+		if (ops && ops->format == fmt)
+			return ops;
+	}
 	CustomQuantRegistry &reg = custom_registry();
 	std::lock_guard<std::mutex> lk(reg.mu);
 	for (size_t i = 0u; i < reg.count; i++) {
@@ -529,7 +547,33 @@ int slice_weight_rows(const TensorView &mat, uint64_t row_off, uint64_t n_rows, 
 	const QuantCpuOps *ops = find_quant_cpu_ops(mat.format);
 	if (!ops)
 		return -ENOTSUP;
-	return ops->slice_rows(mat, row_off, n_rows, out);
+	if (!ops->plan_rows)
+		return ops->slice_rows(mat, row_off, n_rows, out);
+	if (mat.ndims != 2u || mat.dims[0] == 0u || mat.dims[1] == 0u || n_rows == 0u)
+		return -EINVAL;
+	const WeightBundle src = weight_bundle_from_tensor_view(mat);
+	if (!src.materialized || src.n_planes == 0u || src.format != mat.format ||
+	    src.ggml_type != mat.type)
+		return -EINVAL;
+	const WeightSlicePlan plan =
+		plan_weight_rows(src, mat.dims[0], mat.dims[1], row_off, n_rows);
+	if (plan.status != SlicePlanStatus::Ready)
+		return (plan.err_code != 0) ? plan.err_code : -EINVAL;
+	WeightBundle bound{};
+	const int brc = bind_weight_slice(src, plan, bound);
+	if (brc != 0)
+		return brc;
+	TensorView res = mat;
+	res.ndims = 2u;
+	res.dims[0] = mat.dims[0];
+	res.dims[1] = n_rows;
+	res.dims[2] = 1u;
+	res.dims[3] = 1u;
+	res.bundle = bound;
+	res.data = bound.planes[0].data;
+	res.nbytes = bound.planes[0].nbytes;
+	out = std::move(res);
+	return 0;
 }
 
 int slice_weight_expert_2d(const TensorView &t3d, uint32_t expert_idx, uint64_t row_off,

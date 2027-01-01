@@ -423,9 +423,62 @@ float fp8_dot_row(const WeightBundle &b, uint64_t row_idx, const float *x, uint6
 	return s * acc;
 }
 
+void fp8_plan_rows(const WeightBundle &src, uint64_t K, uint64_t R, uint64_t row_off,
+                   uint64_t n_rows, WeightSlicePlan &out)
+{
+	out = WeightSlicePlan{};
+	out.status = SlicePlanStatus::HardError;
+	out.err_code = -EINVAL;
+
+	if (src.format != WeightFormat::Fp8Block2D || src.ggml_type != GgmlType::Unknown ||
+	    K == 0u || R == 0u || n_rows == 0u || row_off > R || n_rows > R - row_off)
+		return;
+
+	TensorView meta_tv{};
+	meta_tv.format = WeightFormat::Fp8Block2D;
+	meta_tv.type = GgmlType::Unknown;
+	meta_tv.ndims = 2u;
+	meta_tv.dims[0] = K;
+	meta_tv.dims[1] = R;
+	meta_tv.bundle = src;
+	meta_tv.bundle.materialized = false;
+	for (uint32_t p = 0u; p < meta_tv.bundle.n_planes && p < kMaxWeightPlanes; p++)
+		meta_tv.bundle.planes[p].data = nullptr;
+	if (fp8_validate_matrix(meta_tv, K, R) != 0)
+		return;
+
+	WeightBundle dst = meta_tv.bundle;
+	for (uint32_t p = 0u; p < 2u; p++) {
+		size_t byte_off = 0u, byte_len = 0u;
+		uint16_t row_phase = 0u;
+		const int s_rc =
+			weight_plane_row_slice_span(meta_tv.bundle.planes[p], R, row_off, n_rows,
+		                                    byte_off, byte_len, &row_phase);
+		if (s_rc == -ENOTSUP) {
+			out.status = SlicePlanStatus::Unsliceable;
+			out.err_code = -ENOTSUP;
+			return;
+		}
+		if (s_rc != 0)
+			return;
+		out.spans[p] = {static_cast<uint8_t>(p), byte_off, byte_len, row_phase};
+		dst.planes[p].data = nullptr;
+		dst.planes[p].nbytes = byte_len;
+		dst.planes[p].expert_stride = 0u;
+		dst.planes[p].tile_row_phase = row_phase;
+	}
+	out.status = SlicePlanStatus::Ready;
+	out.err_code = 0;
+	out.K = K;
+	out.R = n_rows;
+	out.out_meta = dst;
+}
+
 const QuantCpuOps kFp8Block2DCpuOps = {
-	WeightFormat::Fp8Block2D, "fp8_block2d",     &fp8_validate_matrix, &fp8_validate_expert,
-	&fp8_slice_rows,          &fp8_slice_expert, &fp8_dequant_row,     &fp8_dot_row,
+	WeightFormat::Fp8Block2D, "fp8_block2d",   &fp8_validate_matrix,
+	&fp8_validate_expert,     &fp8_slice_rows, &fp8_slice_expert,
+	&fp8_dequant_row,         &fp8_dot_row,    nullptr,
+	&fp8_plan_rows,
 };
 
 } /* namespace */
