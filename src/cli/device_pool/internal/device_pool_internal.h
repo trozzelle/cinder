@@ -19,6 +19,8 @@
 #include <string>
 #include <sys/types.h>
 #include <vector>
+#include "core/kv_types.h"
+#include "core/model_config.h"
 
 namespace cinder::cli
 {

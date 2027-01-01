@@ -27,6 +27,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
+#include "core/engine_options.h"
+#include "fit/model_fit.h"
 
 namespace cinder::cli
 {

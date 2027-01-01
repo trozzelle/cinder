@@ -254,7 +254,7 @@ void handle_metrics_route(int client_fd, const http::HttpReplyContext &cors,
 
 void handle_models_load_route(int client_fd, const http::HttpReplyContext &cors,
                               const http::HttpRequest &req, const RouterConfig &cfg,
-                              DevicePoolManager &pool, ActiveKeepAwake::Lease keep_awake_load)
+                              DevicePoolManager &pool, ActiveKeepAwake *keep_awake)
 {
 	if (req.method != "POST") {
 		send_error_json(client_fd, 405, false, "invalid_request_error",
@@ -278,6 +278,8 @@ void handle_models_load_route(int client_fd, const http::HttpReplyContext &cors,
 		                "not_found_error", "unknown model: " + requested, cors);
 		return;
 	}
+	const ActiveKeepAwake::Lease keep_awake_load =
+		keep_awake ? keep_awake->acquire_lease() : ActiveKeepAwake::Lease{};
 	AcquireResult acq = pool.acquire(m->id, saturate_sec_to_ms(cfg.load_wait_timeout_sec));
 	if (!acq.ok()) {
 		const int st = (acq.error == AcquireError::NotFound)     ? 404

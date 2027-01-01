@@ -163,7 +163,7 @@ void handle_metrics_route(int client_fd, const http::HttpReplyContext &cors,
 
 void handle_models_load_route(int client_fd, const http::HttpReplyContext &cors,
                               const http::HttpRequest &req, const RouterConfig &cfg,
-                              DevicePoolManager &pool, ActiveKeepAwake::Lease keep_awake_load);
+                              DevicePoolManager &pool, ActiveKeepAwake *keep_awake);
 
 void handle_models_unload_route(int client_fd, const http::HttpReplyContext &cors,
                                 const http::HttpRequest &req, const RouterConfig &cfg,
@@ -197,8 +197,7 @@ struct RouterInferenceEnv {
 	std::function<bool(const std::string &, pid_t)> is_slot_ready_with_pid;
 	std::function<void(const std::string &, std::optional<pid_t>)> prune_response_route;
 	std::function<int(const std::string &, AcquireResult &, std::string_view, std::string_view,
-	                  const std::string &, bool, const std::string &, bool,
-	                  const std::string &)>
+	                  const std::string &, bool, const std::string &, bool)>
 		forward_to_child;
 };
 

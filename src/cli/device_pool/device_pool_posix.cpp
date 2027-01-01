@@ -42,6 +42,7 @@
 #include <unistd.h>
 #include <utility>
 #include <vector>
+#include "core/kv_types.h"
 
 namespace cinder::cli
 {

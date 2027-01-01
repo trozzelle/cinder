@@ -19,6 +19,9 @@
 #include <string_view>
 #include <sys/types.h>
 #include <vector>
+#include "base/keep_awake.h"
+#include "cli/cinder_ollama_store.h"
+#include <unordered_map>
 
 namespace cinder::cli
 {
@@ -246,7 +249,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 	}
 	if (req.path == "/v1/models/load") {
 		handle_models_load_route(client_fd, cors, req, copy_config(), *pool_,
-		                         keep_awake_lease());
+		                         keep_awake_.get());
 		return;
 	}
 	if (req.path == "/v1/models/unload") {
@@ -342,11 +345,10 @@ void CinderRouterServer::handle_connection(int client_fd)
 		[this](const std::string &id, std::optional<pid_t> pid) {
 			prune_response_route(id, pid);
 		},
-		[this, client_fd, &cors,
-	         &req](const std::string &cid, AcquireResult &acq, std::string_view ct,
-	               std::string_view body, const std::string &req_m, bool need_rw,
-	               const std::string &prune_id, bool rec_resp, const std::string &unused) {
-			(void)unused;
+		[this, client_fd, &cors, &req](const std::string &cid, AcquireResult &acq,
+	                                       std::string_view ct, std::string_view body,
+	                                       const std::string &req_m, bool need_rw,
+	                                       const std::string &prune_id, bool rec_resp) {
 			return forward_http_to_child(client_fd, cors, cid, acq, req.path,
 		                                     req.method, req.target, req.headers, ct, body,
 		                                     need_rw, req_m, rec_resp, prune_id);

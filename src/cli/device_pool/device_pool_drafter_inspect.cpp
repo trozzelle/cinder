@@ -23,6 +23,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <vector>
+#include "core/kv_types.h"
 
 namespace cinder::cli::device_pool_internal
 {

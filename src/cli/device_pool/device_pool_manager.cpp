@@ -22,6 +22,7 @@
 #include <sys/types.h>
 #include <utility>
 #include <vector>
+#include "core/kv_types.h"
 
 namespace cinder::cli
 {

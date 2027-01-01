@@ -602,7 +602,7 @@ def _iter_device_pool_files(root: pathlib.Path) -> list[pathlib.Path]:
         files.append(legacy)
     pool_dir = root / "src/cli/device_pool"
     if pool_dir.is_dir():
-        for ext in ("*.h", "*.cpp"):
+        for ext in ("*.h", "*.hpp", "*.cpp", "*.mm"):
             files.extend(pool_dir.rglob(ext))
     return sorted(set(files))
 
@@ -944,31 +944,36 @@ def check_centralized_bound_engine_options(
                 build_defs.append((rel, body))
             for _, body in _find_fn_bodies(src, "parse_extra_args_via_schema"):
                 extra_defs.append((rel, body))
-        if not build_defs or not any(
-            _body_calls_any(
-                body,
-                (
-                    "append_bound_engine_argv",
-                    "append_bound_engine_argv_filtered",
-                    "append_bound_engine_flag",
-                ),
-            )
-            for _, body in build_defs
-        ):
-            loc = build_defs[0][0] if build_defs else "src/cli/device_pool"
+        if not build_defs:
             errs.append(
-                f"{loc}: build_child_serve_args() body must delegate to append_bound_engine_argv()"
+                "src/cli/device_pool: build_child_serve_args() body must delegate to append_bound_engine_argv()"
             )
-        if not extra_defs or not any(
-            _body_calls_any(
-                body, ("parse_bound_engine_flag", "parse_bound_engine_args_with_arity")
-            )
-            for _, body in extra_defs
-        ):
-            loc = extra_defs[0][0] if extra_defs else "src/cli/device_pool"
+        else:
+            for loc, body in build_defs:
+                if not _body_calls_any(
+                    body,
+                    (
+                        "append_bound_engine_argv",
+                        "append_bound_engine_argv_filtered",
+                        "append_bound_engine_flag",
+                    ),
+                ):
+                    errs.append(
+                        f"{loc}: build_child_serve_args() body must delegate to append_bound_engine_argv()"
+                    )
+        if not extra_defs:
             errs.append(
-                f"{loc}: parse_extra_args_via_schema() body must delegate to parse_bound_engine_flag() / parse_bound_engine_args_with_arity()"
+                "src/cli/device_pool: parse_extra_args_via_schema() body must delegate to parse_bound_engine_flag() / parse_bound_engine_args_with_arity()"
             )
+        else:
+            for loc, body in extra_defs:
+                if not _body_calls_any(
+                    body,
+                    ("parse_bound_engine_flag", "parse_bound_engine_args_with_arity"),
+                ):
+                    errs.append(
+                        f"{loc}: parse_extra_args_via_schema() body must delegate to parse_bound_engine_flag() / parse_bound_engine_args_with_arity()"
+                    )
 
     files: list[pathlib.Path] = []
     for d in (root / "src", root / "apps"):
@@ -982,6 +987,8 @@ def check_centralized_bound_engine_options(
         "apps/cinder-infer/main.cpp": 1,
         "src/cli/cinder_device_pool.cpp": 1,
     }
+    device_pool_matched_flags: set[str] = set()
+    device_pool_flag_files: list[str] = []
     for p in sorted(set(files)):
         rel = p.relative_to(root).as_posix()
         if rel in ("src/core/engine_options.h", "src/core/engine_options.cpp", "src/fit/cli_options.h"):
@@ -993,15 +1000,24 @@ def check_centralized_bound_engine_options(
             if flag in bound_flags:
                 matched_flags.add(flag)
         if rel.startswith("src/cli/device_pool/"):
-            threshold = 1
-        else:
-            threshold = strict_thresholds.get(rel, 6)
+            if matched_flags:
+                device_pool_matched_flags.update(matched_flags)
+                device_pool_flag_files.append(rel)
+            continue
+        threshold = strict_thresholds.get(rel, 6)
         if len(matched_flags) > threshold:
             sample = ", ".join(sorted(matched_flags)[:5])
             errs.append(
                 f"{rel}: ad-hoc bound engine-flag parser chain ({len(matched_flags)} distinct bound flags, e.g. {sample}) "
                 f"exceeds limit ({threshold}); delegate to parse_bound_engine_flag()"
             )
+    if len(device_pool_matched_flags) > 1:
+        sample = ", ".join(sorted(device_pool_matched_flags)[:5])
+        where = ", ".join(device_pool_flag_files)
+        errs.append(
+            f"src/cli/device_pool/ ({where}): ad-hoc bound engine-flag parser chain ({len(device_pool_matched_flags)} distinct bound flags, e.g. {sample}) "
+            "exceeds limit (1); delegate to parse_bound_engine_flag()"
+        )
 
     return errs
 
@@ -1385,7 +1401,7 @@ def run_self_tests() -> None:
         "void parse_extra_args_via_schema() { std::string e; (void)parse_bound_engine_args_with_arity(args, opts, &st, e, false); }\n"
     )
     split_base["src/cli/device_pool/device_pool_child_args.cpp"] = (
-        'std::vector<std::string> build_child_serve_args() { std::vector<std::string> a; if (x == "--prefill-chunk") {} append_bound_engine_argv_filtered(opts, def, nullptr, a); return a; }\n'
+        'std::vector<std::string> build_child_serve_args() { std::vector<std::string> a; if (x == "--context-len") {} append_bound_engine_argv_filtered(opts, def, nullptr, a); return a; }\n'
     )
     assert check_all(split_base) == []
 
@@ -1415,17 +1431,24 @@ def run_self_tests() -> None:
         with_split(
             "src/cli/device_pool/device_pool_fit.cpp",
             split_base["src/cli/device_pool/device_pool_fit.cpp"]
-            + 'void adhoc(const std::string &a) { if (a == "--mode" || a == "--model") {} }\n',
+            + 'void adhoc(const std::string &a) { if (a == "--mode") {} }\n',
         )
     )
     assert len(errs) == 1 and "src/cli/device_pool/device_pool_fit.cpp" in errs[0] and "exceeds limit (1)" in errs[0], errs
     errs = check_all(
         with_split(
             "src/cli/device_pool/internal/device_pool_internal.h",
-            'inline void adhoc(const std::string &a) { if (a == "--mode" || a == "--model") {} }\n',
+            'inline void adhoc(const std::string &a) { if (a == "--mode") {} }\n',
         )
     )
     assert len(errs) == 1 and "src/cli/device_pool/internal/device_pool_internal.h" in errs[0] and "exceeds limit (1)" in errs[0], errs
+    errs = check_all(
+        with_split(
+            "src/cli/device_pool/device_pool_extra_dup.cpp",
+            "void parse_extra_args_via_schema() {}\n",
+        )
+    )
+    assert len(errs) == 1 and "src/cli/device_pool/device_pool_extra_dup.cpp" in errs[0] and "parse_extra_args_via_schema()" in errs[0], errs
 
 
 if SELF_TEST:

@@ -23,6 +23,8 @@
 #include <unistd.h>
 #include <utility>
 #include <vector>
+#include "core/kv_types.h"
+#include "core/model_config.h"
 
 namespace cinder::cli::device_pool_internal
 {

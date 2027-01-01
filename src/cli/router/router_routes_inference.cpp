@@ -254,10 +254,10 @@ void handle_forwarded_inference_route(int client_fd, const http::HttpReplyContex
 		send_response_not_found(client_fd, cors);
 		return;
 	}
-	const int upstream_status = env.forward_to_child(
-		canonical_id, acq, parsed.outbound_content_type, outbound_body,
-		parsed.requested_model, need_model_rewrite, parsed.prev_resp_id,
-		parsed.record_responses_route, std::string{});
+	const int upstream_status =
+		env.forward_to_child(canonical_id, acq, parsed.outbound_content_type, outbound_body,
+	                             parsed.requested_model, need_model_rewrite,
+	                             parsed.prev_resp_id, parsed.record_responses_route);
 	if (keep_alive.present && upstream_status >= 200 && upstream_status < 300) {
 		env.pool.set_slot_keep_alive(canonical_id, router_keep_alive_pool_sec(keep_alive),
 		                             acq.lease.generation());
