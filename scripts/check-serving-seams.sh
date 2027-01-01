@@ -4,7 +4,7 @@
 # (docs/adr/0005-shared-http-transport-and-option-schema.md).
 #
 # Verifies:
-#   1. Zero thread_local CORS/reply globals in src/server/**/*.{h,cpp} / scope_server.cpp.
+#   1. Zero thread_local CORS/reply globals in src/server/**/*.{h,cpp} and src/scope/**/*.{h,cpp}.
 #   2. Single HttpTransport owner for HTTP/auth/CORS/chunked primitives.
 #   3. Transitive zero-GPU isolation of engine_options.h / src/core/engine_options/
 #      and http_transport.{h,cpp}, plus zero duplicate option-schema helpers/casts.
@@ -408,9 +408,10 @@ def check_no_thread_local_reply(
     if server_dir.is_dir():
         for ext in ("*.h", "*.cpp"):
             files.extend(server_dir.rglob(ext))
-    scope_server = root / "src" / "scope" / "scope_server.cpp"
-    if scope_server.is_file():
-        files.append(scope_server)
+    scope_dir = root / "src" / "scope"
+    if scope_dir.is_dir():
+        for ext in ("*.h", "*.cpp"):
+            files.extend(scope_dir.rglob(ext))
     for p in sorted(set(files)):
         rel = p.relative_to(root).as_posix()
         if rel in allowlist or not p.is_file():
@@ -1176,7 +1177,7 @@ def run_self_tests() -> None:
         )
     ) == []
 
-    # 1. thread_local CORS/reply globals rejected (across split src/server/** and scope_server.cpp).
+    # 1. thread_local CORS/reply globals rejected (across split src/server/** and src/scope/**).
     errs = check_all(with_file("src/server/server.cpp", "thread_local CorsReplyPolicy g_cors_reply_policy;\n"))
     assert len(errs) == 1 and "thread_local" in errs[0], errs
     errs = check_all(with_file("src/server/server_http_loop.cpp", "thread_local CorsReplyPolicy g_cors_reply_policy;\n"))
@@ -1187,6 +1188,10 @@ def run_self_tests() -> None:
     assert len(errs) == 1 and "src/server/routes/server_openai.cpp" in errs[0] and "thread_local" in errs[0], errs
     errs = check_all(with_file("src/scope/scope_server.cpp", "thread_local std::string g_scope_reply_origin;\n"))
     assert len(errs) == 1 and "thread_local" in errs[0], errs
+    errs = check_all(with_file("src/scope/scope_server_hooks.cpp", "thread_local std::string g_scope_reply_origin;\n"))
+    assert len(errs) == 1 and "src/scope/scope_server_hooks.cpp" in errs[0] and "thread_local" in errs[0], errs
+    errs = check_all(with_file("src/scope/router/scope_router.cpp", "thread_local std::string g_cors_origin;\n"))
+    assert len(errs) == 1 and "src/scope/router/scope_router.cpp" in errs[0] and "thread_local" in errs[0], errs
 
     # 2. Duplicate HTTP/auth/CORS/chunked definitions rejected.
     for sym in ("constant_time_equals", "verify_request_api_key", "parse_cors_origin_config", "read_http_request"):
