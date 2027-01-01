@@ -8,7 +8,7 @@
 #   libexec/cinder/{cinder-infer,cinder-serve,cinder-tui,cinder_dock_agent.py}
 #   lib/libmacrdna_metal.dylib  (local symlink only when macrdna lives outside
 #                                /opt/homebrew/opt/macrdna/libexec and /opt/macrdna)
-#   share/cinder/{VERSION,install.json,licenses/,metal_ops.metallib,metal4_ops.metallib,r9700_ops.hsaco}
+#   share/cinder/{VERSION,install.json,licenses/,ui/,metal_ops.metallib,metal4_ops.metallib,r9700_ops.hsaco}
 
 set -euo pipefail
 export PATH="$PATH:${HOMEBREW_PREFIX:+$HOMEBREW_PREFIX/bin:}/opt/homebrew/bin:/usr/local/bin"
@@ -149,6 +149,9 @@ if (( ! STAGE_EXISTING )); then
     CINDER_VERSION="$VERSION" \
     MACOS_MIN_VERSION="$MACOS_MIN_VERSION" \
     MACRDNA_PREFIX="$MACRDNA_PREFIX"
+  command -v npm >/dev/null 2>&1 || die "Node.js npm toolchain not found; install Node.js >= 20 to build the embedded Web UI"
+  step "Building embedded Web UI (share/cinder/ui)"
+  make -C "$ROOT" webui
   if (( WITH_HIP )); then
     step "Compiling R9700 gfx1201 HIP kernels via macrdna-hipcc"
     make -C "$ROOT" engine-hsaco \
@@ -188,6 +191,16 @@ stage_file() {
   track_file "$rt" "$rel"
 }
 
+stage_dir_tree() {
+  local rt="$1" src_dir="$2" rel_root="$3"
+  [[ -d "$src_dir" ]] || die "missing expected directory: $src_dir"
+  local f rel
+  while IFS= read -r -d '' f; do
+    rel="${f#"$src_dir/"}"
+    stage_file "$rt" "$f" "$rel_root/$rel"
+  done < <(find "$src_dir" -type f -print0 | LC_ALL=C sort -z)
+}
+
 rewrite_engine_rpaths() {
   local bin="$1"
   local existing
@@ -220,6 +233,12 @@ stage_exec core "$ROOT/build/cinder-tui" "libexec/cinder/cinder-tui"
 if [[ -f "$ROOT/tools/cinder_dock_agent.py" ]]; then
   stage_exec core "$ROOT/tools/cinder_dock_agent.py" "libexec/cinder/cinder_dock_agent.py"
 fi
+[[ -f "$ROOT/build/share/cinder/ui/index.html" ]] || die "missing expected Web UI bundle: $ROOT/build/share/cinder/ui/index.html (run 'make webui')"
+[[ -f "$ROOT/build/share/cinder/ui/index.html.gz" ]] || die "missing expected pre-gzipped Web UI index: $ROOT/build/share/cinder/ui/index.html.gz (run 'make webui')"
+if [[ -e "$PREFIX/share/cinder/ui" ]] && [[ ! "$PREFIX/share/cinder/ui" -ef "$ROOT/build/share/cinder/ui" ]]; then
+  rm -rf "$PREFIX/share/cinder/ui"
+fi
+stage_dir_tree core "$ROOT/build/share/cinder/ui" "share/cinder/ui"
 
 if [[ -f "$ROOT/build/engine/metal_ops.metallib" ]]; then
   stage_file core "$ROOT/build/engine/metal_ops.metallib" "share/cinder/metal_ops.metallib"
