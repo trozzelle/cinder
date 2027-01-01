@@ -1,0 +1,88 @@
+:root,
+[data-theme='light'] {
+  color-scheme: light;
+
+  --bg-canvas: #ffffff;
+  --bg-sidebar: #f7f7f5;
+  --bg-surface: #ffffff;
+  --bg-elevated: #ffffff;
+  --bg-subtle: #f3f3f0;
+  --bg-hover: #ecebe7;
+  --bg-active: #e6e5e0;
+
+  --border-hairline: #ecebe8;
+  --border-strong: #e4e4e7;
+
+  --text-primary: #18181b;
+  --text-secondary: #52525b;
+  --text-muted: #71717a;
+
+  --accent-primary: #c2410c;
+  --accent-hover: #ea580c;
+  --accent-soft: #fff7ed;
+  --accent-contrast: #ffffff;
+
+  --status-green: #15803d;
+  --status-green-bg: #dcfce7;
+  --status-amber: #b45309;
+  --status-amber-bg: #fef3c7;
+  --status-red: #b91c1c;
+  --status-red-bg: #fee2e2;
+  --status-blue: #1d4ed8;
+  --status-blue-bg: #dbeafe;
+
+  --code-bg: #f7f7f5;
+  --code-border: #e4e4e7;
+  --hljs-kw: #9333ea;
+  --hljs-str: #15803d;
+  --hljs-num: #c2410c;
+  --hljs-fn: #1d4ed8;
+  --hljs-com: #71717a;
+  --hljs-type: #0f766e;
+
+  --shadow-popover: 0 10px 28px -6px rgb(24 24 27 / 0.12), 0 4px 10px -4px rgb(24 24 27 / 0.06);
+}
+
+[data-theme='dark'] {
+  color-scheme: dark;
+
+  --bg-canvas: #0d0e11;
+  --bg-sidebar: #13151a;
+  --bg-surface: #171920;
+  --bg-elevated: #1c1f27;
+  --bg-subtle: #1d2028;
+  --bg-hover: #252833;
+  --bg-active: #2e3240;
+
+  --border-hairline: #232631;
+  --border-strong: #2e3240;
+
+  --text-primary: #f4f4f5;
+  --text-secondary: #a1a1aa;
+  --text-muted: #71717a;
+
+  --accent-primary: #f97316;
+  --accent-hover: #fb923c;
+  --accent-soft: rgba(249, 115, 22, 0.14);
+  --accent-contrast: #0d0e11;
+
+  --status-green: #4ade80;
+  --status-green-bg: rgba(74, 222, 128, 0.14);
+  --status-amber: #fbbf24;
+  --status-amber-bg: rgba(251, 191, 36, 0.14);
+  --status-red: #f87171;
+  --status-red-bg: rgba(248, 113, 113, 0.14);
+  --status-blue: #60a5fa;
+  --status-blue-bg: rgba(96, 165, 250, 0.14);
+
+  --code-bg: #13151a;
+  --code-border: #232631;
+  --hljs-kw: #c084fc;
+  --hljs-str: #4ade80;
+  --hljs-num: #fb923c;
+  --hljs-fn: #60a5fa;
+  --hljs-com: #71717a;
+  --hljs-type: #2dd4bf;
+
+  --shadow-popover: 0 12px 32px -6px rgb(0 0 0 / 0.55), 0 4px 12px -4px rgb(0 0 0 / 0.4);
+}
