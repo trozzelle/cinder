@@ -8,7 +8,7 @@
 #   2. Single HttpTransport owner for HTTP/auth/CORS/chunked primitives.
 #   3. Transitive zero-GPU isolation of engine_options.{h,cpp} and
 #      http_transport.{h,cpp}, plus zero duplicate option-schema helpers/casts.
-#   4. Zero mirrored router drafter sizing helpers in cinder_device_pool.cpp.
+#   4. Zero mirrored router drafter sizing helpers in cinder_device_pool.cpp / src/cli/device_pool/.
 #
 # Pass --self-test to also run built-in positive/negative self-checks.
 
@@ -595,22 +595,32 @@ def check_no_duplicate_placement_solver(root: pathlib.Path) -> list[str]:
     return errs
 
 
+def _iter_device_pool_files(root: pathlib.Path) -> list[pathlib.Path]:
+    files: list[pathlib.Path] = []
+    legacy = root / "src/cli/cinder_device_pool.cpp"
+    if legacy.is_file():
+        files.append(legacy)
+    pool_dir = root / "src/cli/device_pool"
+    if pool_dir.is_dir():
+        for ext in ("*.h", "*.cpp"):
+            files.extend(pool_dir.rglob(ext))
+    return sorted(set(files))
+
+
 def check_no_mirrored_router_drafter_sizing(
     root: pathlib.Path, allowlist: frozenset[str] = ROUTER_DRAFTER_ALLOWLIST
 ) -> list[str]:
     errs: list[str] = []
-    rel = "src/cli/cinder_device_pool.cpp"
-    if rel in allowlist:
-        return errs
-    p = root / rel
-    if not p.is_file():
-        return errs
-    src = p.read_text(encoding="utf-8")
-    for name, ln, _ in extract_fn_defs_with_bodies(src):
-        if name in ROUTER_DRAFTER_FNS:
-            errs.append(
-                f"{rel}:{ln}: mirrored router drafter sizing '{name}' must delegate to src/fit/model_memory_geometry"
-            )
+    for p in _iter_device_pool_files(root):
+        rel = p.relative_to(root).as_posix()
+        if rel in allowlist:
+            continue
+        src = p.read_text(encoding="utf-8")
+        for name, ln, _ in extract_fn_defs_with_bodies(src):
+            if name in ROUTER_DRAFTER_FNS:
+                errs.append(
+                    f"{rel}:{ln}: mirrored router drafter sizing '{name}' must delegate to src/fit/model_memory_geometry"
+                )
     return errs
 
 
@@ -923,11 +933,18 @@ def check_centralized_bound_engine_options(
                     f"{rel}: print_usage() body must delegate to format_engine_options_usage()"
                 )
 
-    pool_cpp = root / "src/cli/cinder_device_pool.cpp"
-    if pool_cpp.is_file():
-        src = pool_cpp.read_text(encoding="utf-8")
-        build_bodies = _find_fn_bodies(src, "build_child_serve_args")
-        if not build_bodies or not any(
+    pool_files = _iter_device_pool_files(root)
+    if pool_files:
+        build_defs: list[tuple[str, str]] = []
+        extra_defs: list[tuple[str, str]] = []
+        for p in pool_files:
+            rel = p.relative_to(root).as_posix()
+            src = p.read_text(encoding="utf-8")
+            for _, body in _find_fn_bodies(src, "build_child_serve_args"):
+                build_defs.append((rel, body))
+            for _, body in _find_fn_bodies(src, "parse_extra_args_via_schema"):
+                extra_defs.append((rel, body))
+        if not build_defs or not any(
             _body_calls_any(
                 body,
                 (
@@ -936,20 +953,21 @@ def check_centralized_bound_engine_options(
                     "append_bound_engine_flag",
                 ),
             )
-            for _, body in build_bodies
+            for _, body in build_defs
         ):
+            loc = build_defs[0][0] if build_defs else "src/cli/device_pool"
             errs.append(
-                "src/cli/cinder_device_pool.cpp: build_child_serve_args() body must delegate to append_bound_engine_argv()"
+                f"{loc}: build_child_serve_args() body must delegate to append_bound_engine_argv()"
             )
-        extra_bodies = _find_fn_bodies(src, "parse_extra_args_via_schema")
-        if not extra_bodies or not any(
+        if not extra_defs or not any(
             _body_calls_any(
                 body, ("parse_bound_engine_flag", "parse_bound_engine_args_with_arity")
             )
-            for _, body in extra_bodies
+            for _, body in extra_defs
         ):
+            loc = extra_defs[0][0] if extra_defs else "src/cli/device_pool"
             errs.append(
-                "src/cli/cinder_device_pool.cpp: parse_extra_args_via_schema() body must delegate to parse_bound_engine_flag() / parse_bound_engine_args_with_arity()"
+                f"{loc}: parse_extra_args_via_schema() body must delegate to parse_bound_engine_flag() / parse_bound_engine_args_with_arity()"
             )
 
     files: list[pathlib.Path] = []
@@ -974,7 +992,10 @@ def check_centralized_bound_engine_options(
             flag = next(g for g in m.groups() if g)
             if flag in bound_flags:
                 matched_flags.add(flag)
-        threshold = strict_thresholds.get(rel, 6)
+        if rel.startswith("src/cli/device_pool/"):
+            threshold = 1
+        else:
+            threshold = strict_thresholds.get(rel, 6)
         if len(matched_flags) > threshold:
             sample = ", ".join(sorted(matched_flags)[:5])
             errs.append(
@@ -1354,6 +1375,57 @@ def run_self_tests() -> None:
         )
     )
     assert len(errs) == 1 and "ad-hoc bound engine-flag parser chain" in errs[0] and "exceeds limit (6)" in errs[0], errs
+
+    # Split src/cli/router/ and src/cli/device_pool/ recursive positive + negative checks.
+    split_base = {k: v for k, v in base.items() if k not in ("src/cli/cinder_router.cpp", "src/cli/cinder_device_pool.cpp")}
+    split_base["src/cli/router/internal/router_internal.h"] = '#pragma once\n#include "base/http_transport.h"\n'
+    split_base["src/cli/router/router_http_utils.cpp"] = '#include "cli/router/internal/router_internal.h"\nvoid ok_router() {}\n'
+    split_base["src/cli/device_pool/internal/device_pool_internal.h"] = "#pragma once\n"
+    split_base["src/cli/device_pool/device_pool_fit.cpp"] = (
+        "void parse_extra_args_via_schema() { std::string e; (void)parse_bound_engine_args_with_arity(args, opts, &st, e, false); }\n"
+    )
+    split_base["src/cli/device_pool/device_pool_child_args.cpp"] = (
+        'std::vector<std::string> build_child_serve_args() { std::vector<std::string> a; if (x == "--prefill-chunk") {} append_bound_engine_argv_filtered(opts, def, nullptr, a); return a; }\n'
+    )
+    assert check_all(split_base) == []
+
+    def with_split(rel: str, text: str) -> dict[str, str]:
+        out = dict(split_base)
+        out[rel] = text
+        return out
+
+    # Recursive duplicate HTTP/CORS/chunked check across src/cli/router/**/*.{h,cpp}.
+    errs = check_all(with_split("src/cli/router/router_http_utils.cpp", "void verify_request_api_key() {}\n"))
+    assert len(errs) == 1 and "src/cli/router/router_http_utils.cpp" in errs[0] and "verify_request_api_key" in errs[0], errs
+    errs = check_all(with_split("src/cli/router/internal/router_internal.h", "class IncrementalChunkDecoder {\n};\n"))
+    assert len(errs) == 1 and "src/cli/router/internal/router_internal.h" in errs[0] and "IncrementalChunkDecoder" in errs[0], errs
+
+    # Recursive mirrored router drafter sizing check across src/cli/device_pool/**/*.{h,cpp}.
+    errs = check_all(with_split("src/cli/device_pool/device_pool_drafter_inspect.cpp", "uint64_t estimate_router_dflash2_bytes() { return 0; }\n"))
+    assert len(errs) == 1 and "src/cli/device_pool/device_pool_drafter_inspect.cpp" in errs[0] and "estimate_router_dflash2_bytes" in errs[0], errs
+    errs = check_all(with_split("src/cli/device_pool/internal/device_pool_internal.h", "inline uint64_t estimate_router_eagle3_bytes() { return 0; }\n"))
+    assert len(errs) == 1 and "src/cli/device_pool/internal/device_pool_internal.h" in errs[0] and "estimate_router_eagle3_bytes" in errs[0], errs
+
+    # Recursive bound-option delegation + strict <= 1 threshold across src/cli/device_pool/**/*.{h,cpp}.
+    errs = check_all(with_split("src/cli/device_pool/device_pool_fit.cpp", "void parse_extra_args_via_schema() {}\n"))
+    assert len(errs) == 1 and "src/cli/device_pool/device_pool_fit.cpp" in errs[0] and "parse_extra_args_via_schema()" in errs[0], errs
+    errs = check_all(with_split("src/cli/device_pool/device_pool_child_args.cpp", "void build_child_serve_args() {}\n"))
+    assert len(errs) == 1 and "src/cli/device_pool/device_pool_child_args.cpp" in errs[0] and "build_child_serve_args()" in errs[0], errs
+    errs = check_all(
+        with_split(
+            "src/cli/device_pool/device_pool_fit.cpp",
+            split_base["src/cli/device_pool/device_pool_fit.cpp"]
+            + 'void adhoc(const std::string &a) { if (a == "--mode" || a == "--model") {} }\n',
+        )
+    )
+    assert len(errs) == 1 and "src/cli/device_pool/device_pool_fit.cpp" in errs[0] and "exceeds limit (1)" in errs[0], errs
+    errs = check_all(
+        with_split(
+            "src/cli/device_pool/internal/device_pool_internal.h",
+            'inline void adhoc(const std::string &a) { if (a == "--mode" || a == "--model") {} }\n',
+        )
+    )
+    assert len(errs) == 1 and "src/cli/device_pool/internal/device_pool_internal.h" in errs[0] and "exceeds limit (1)" in errs[0], errs
 
 
 if SELF_TEST:

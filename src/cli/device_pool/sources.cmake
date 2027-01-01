@@ -1,0 +1,10 @@
+set(CINDER_CLI_DEVICE_POOL_SRCS
+  src/cli/device_pool/device_pool_acquire.cpp
+  src/cli/device_pool/device_pool_child_args.cpp
+  src/cli/device_pool/device_pool_drafter_inspect.cpp
+  src/cli/device_pool/device_pool_fit.cpp
+  src/cli/device_pool/device_pool_lifecycle.cpp
+  src/cli/device_pool/device_pool_logs.cpp
+  src/cli/device_pool/device_pool_manager.cpp
+  src/cli/device_pool/device_pool_posix.cpp
+)
