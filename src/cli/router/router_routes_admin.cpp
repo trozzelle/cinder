@@ -160,6 +160,16 @@ void handle_v1_status_route(int client_fd, const http::HttpReplyContext &cors,
 	hw["loaded_count"] = static_cast<int64_t>(snap.loaded_count);
 	hw["max_loaded"] = static_cast<int64_t>(snap.max_loaded);
 
+	HostUmaStats uma;
+	if (probe_host_uma_stats(uma)) {
+		hw["uma_total_bytes"] = static_cast<int64_t>(uma.total_bytes);
+		hw["uma_used_bytes"] = static_cast<int64_t>(uma.used_bytes);
+		hw["uma_wired_bytes"] = static_cast<int64_t>(uma.wired_bytes);
+		hw["uma_active_bytes"] = static_cast<int64_t>(uma.active_bytes);
+		hw["uma_free_bytes"] = static_cast<int64_t>(uma.free_bytes);
+		hw["metal_wired_limit_bytes"] = static_cast<int64_t>(uma.metal_wired_limit_bytes);
+	}
+
 	if (enable_daemon_telemetry) {
 		DaemonTelemetry tel;
 		if (probe_macrdnad(socket_path, &tel, 500) == 0) {

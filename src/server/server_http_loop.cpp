@@ -283,6 +283,17 @@ void CinderServer::handle_connection(int fd)
 		send_http_response(fd, code, "application/json", body, reply_ctx);
 		return;
 	}
+	if (webui_cfg_.enabled && (req.method == "GET" || req.method == "HEAD") &&
+	    !webui::is_api_path(req.path)) {
+		const webui::StaticServeResult sr =
+			webui::try_serve_static(webui_cfg_, req.method, req.path, req.headers);
+		if (sr.handled) {
+			req_log.ctx.quiet_poll = true;
+			record_req_log_status(fd, sr.status);
+			webui::send_static_response(fd, sr, reply_ctx);
+			return;
+		}
+	}
 	if (!opts_.api_key.empty() && !http::verify_request_api_key(req.headers, opts_.api_key)) {
 		if (is_anthropic_path(req.path))
 			send_anthropic_error(fd, 401, "invalid or missing API key", reply_ctx);

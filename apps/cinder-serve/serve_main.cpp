@@ -71,6 +71,9 @@ void print_usage(const char *prog)
 		"X-Api-Key\n"
 		"                              (prefer $CINDER_API_KEY env var so secrets stay out "
 		"of ps)\n"
+		"  --ui-dir <path>           Serve embedded Web UI assets from this directory\n"
+		"                              (default: $CINDER_UI_DIR or share/cinder/ui)\n"
+		"  --no-ui                   Disable the embedded Web UI (or $CINDER_NO_UI=1)\n"
 		"  --idle-release <dur>        Release the model's memory after this much idle "
 		"time: off | <seconds> | 90s | 10m | 1.5h\n"
 		"                              (default: off). The next request reloads it; POST "
@@ -365,6 +368,17 @@ int main(int argc, char **argv)
 			log_ov.log_prompts = true;
 		} else if (a == "--full-logging") {
 			log_ov.full_logging = true;
+		} else if (a == "--ui-dir") {
+			const char *v = req_arg(i, "--ui-dir");
+			if (!v)
+				return 2;
+			if (v[0] == '\0') {
+				std::fprintf(stderr, "Error: --ui-dir must not be empty\n");
+				return 2;
+			}
+			sopts.ui_dir = v;
+		} else if (a == "--no-ui") {
+			sopts.no_ui = true;
 		} else if (a == "--estimate-only") {
 			estimate_only = true;
 		} else if (a == "--json") {

@@ -295,7 +295,7 @@ void test_router_reserved_extra_args_rejected()
 		check_rejected(std::string(spec.flag), std::string(spec.router_toml_key),
 		               spec.value_kind == OptionValueKind::Flag, true);
 	}
-	CHECK(reserved_count == 72u);
+	CHECK(reserved_count == 74u);
 
 	/* Verify arity and router_reserved schema metadata for all 9 logging flags. */
 	struct LoggingFlagExpect {

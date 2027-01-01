@@ -145,6 +145,7 @@ int CinderServer::start(const ServerOptions &opts, std::string *err)
 	}
 	if (int crc = http::parse_cors_origin_config(opts_.cors_origin, cors_cfg_, err); crc != 0)
 		return crc;
+	webui_cfg_ = webui::resolve_webui_config(opts_.ui_dir, opts_.no_ui);
 	if (!http::is_valid_api_key(opts_.api_key)) {
 		set_err(err, "invalid --api-key / $CINDER_API_KEY (must contain printable non-whitespace ASCII characters)");
 		return -EINVAL;

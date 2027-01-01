@@ -27,6 +27,7 @@
 #include "base/keep_awake.h"
 #include "base/log.h"
 #include "base/net_socket.h"
+#include "base/webui_static.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -67,6 +68,8 @@ struct RouterCliOverrides {
 	std::optional<bool> keep_awake; /* --keep-awake / --no-keep-awake */
 	bool                        allow_auto_pull   = false;
 	log::LogConfigOverrides log;
+	std::optional<std::string> ui_dir;
+	std::optional<bool> no_ui;
 };
 using PullModelFn = std::function<int(const PullModelOptions &,
                                       const PullProgressCallback &,
@@ -219,6 +222,7 @@ private:
 	std::condition_variable pull_cv_;
 	std::set<std::string>   pulling_models_;
 	RouterConfig       cfg_;
+	webui::StaticServeConfig webui_cfg_;
 
 	std::unique_ptr<DevicePoolManager> pool_;
 	std::unique_ptr<OllamaModelStore>  ollama_store_;
@@ -248,6 +252,9 @@ private:
 	std::list<ResponseRouteEntry>                                            resp_lru_;
 	std::unordered_map<std::string, std::list<ResponseRouteEntry>::iterator> resp_map_;
 };
+
+/* Apply parsed CLI overrides onto a loaded RouterConfig (CLI > TOML > env). */
+void apply_cli_overrides_to_config(RouterConfig &cfg, const RouterCliOverrides &ov);
 
 /* CLI entrypoint for `cinder serve --router [...]`. */
 int cmd_serve_router(const InstallPaths &paths, const std::vector<std::string> &args);

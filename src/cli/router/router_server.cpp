@@ -260,6 +260,12 @@ int CinderRouterServer::start(std::string *err)
 			}
 		}
 	}
+	{
+		const webui::StaticServeConfig init_wcfg =
+			webui::resolve_webui_config(cfg_.ui_dir, cfg_.no_ui);
+		std::lock_guard<std::mutex> lk(cfg_mu_);
+		webui_cfg_ = init_wcfg;
+	}
 	max_request_body_bytes_.store(compute_router_max_request_body_bytes(cfg_),
 	                              std::memory_order_release);
 	pool_ = std::make_unique<DevicePoolManager>(std::move(ops));
@@ -481,9 +487,12 @@ int CinderRouterServer::reload_config(std::string *err)
 	rc = pool_->reload_config(next, err);
 	if (rc != 0)
 		return rc;
+	const webui::StaticServeConfig next_webui =
+		webui::resolve_webui_config(next.ui_dir, next.no_ui);
 	{
 		std::lock_guard<std::mutex> lk(cfg_mu_);
 		cfg_ = next;
+		webui_cfg_ = next_webui;
 	}
 	max_request_body_bytes_.store(compute_router_max_request_body_bytes(next),
 	                              std::memory_order_release);
@@ -500,9 +509,12 @@ int CinderRouterServer::reload_config(const RouterConfig &new_cfg, std::string *
 	int rc = pool_->reload_config(new_cfg, err);
 	if (rc != 0)
 		return rc;
+	const webui::StaticServeConfig next_webui =
+		webui::resolve_webui_config(new_cfg.ui_dir, new_cfg.no_ui);
 	{
 		std::lock_guard<std::mutex> lk(cfg_mu_);
 		cfg_ = new_cfg;
+		webui_cfg_ = next_webui;
 	}
 	max_request_body_bytes_.store(compute_router_max_request_body_bytes(new_cfg),
 	                              std::memory_order_release);
