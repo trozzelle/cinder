@@ -68,6 +68,7 @@ ALLOWED_LAYER_DEPS: dict[str, frozenset[str]] = {
 
 BACKEND_FAMILIES = frozenset({"common", "cpu", "metal", "hip", "cuda"})
 MODALITY_FAMILIES = frozenset({"vision", "audio", "stt", "tts", "inkling2"})
+SCOPE_SUBPKGS = frozenset({"store", "router", "fit", "jobs"})
 
 ZERO_GPU_SUBSYSTEMS = frozenset(
     {"base", "core", "quant", "formats", "text", "fit", "cli"}
@@ -298,13 +299,13 @@ def _check_two_level_include(
     subsys = src_rel.parts[0]
     if (
         subsys == "scope"
-        and len(src_rel.parts) < 3
         and len(inc_parts) >= 3
-        and inc_parts[1] == "store"
+        and inc_parts[1] in SCOPE_SUBPKGS
         and "internal" in inc_parts
     ):
-        errors.append(f"{rel_repo}: includes private internal header {inc!r}")
-        return
+        tgt_subpkg = inc_parts[1]
+        if not (len(src_rel.parts) >= 3 and src_rel.parts[1] == tgt_subpkg):
+            errors.append(f"{rel_repo}: includes private internal header {inc!r}")
     if len(src_rel.parts) < 3 or len(inc_parts) < 2:
         return
     src_subpkg = src_rel.parts[1]

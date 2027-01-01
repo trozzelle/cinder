@@ -295,12 +295,16 @@ target_link_libraries(cinder_runtime PUBLIC
 # ---------------------------------------------------------------------------
 # L7: Scope Engine/Server, HTTP Serving Stack, Zero-GPU CLI
 # ---------------------------------------------------------------------------
+include(src/scope/fit/sources.cmake)
+include(src/scope/jobs/sources.cmake)
+include(src/scope/router/sources.cmake)
 add_library(cinder_scope STATIC
-  src/scope/scope_fit.cpp
-  src/scope/scope_jobs.cpp
+  ${CINDER_SCOPE_FIT_SRCS}
+  ${CINDER_SCOPE_JOBS_SRCS}
   src/scope/scope_live.cpp
-  src/scope/scope_router.cpp
+  ${CINDER_SCOPE_ROUTER_SRCS}
   src/scope/scope_server.cpp
+  src/scope/scope_server_hooks.cpp
 )
 target_link_libraries(cinder_scope PUBLIC cinder_runtime cinder_scope_store)
 

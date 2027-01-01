@@ -4,7 +4,7 @@
 # (docs/adr/0005-shared-http-transport-and-option-schema.md).
 #
 # Verifies:
-#   1. Zero thread_local CORS/reply globals in src/server/**/*.{h,cpp} / scope_server.cpp.
+#   1. Zero thread_local CORS/reply globals in src/server/**/*.{h,cpp} and src/scope/**/*.{h,cpp}.
 #   2. Single HttpTransport owner for HTTP/auth/CORS/chunked primitives.
 #   3. Transitive zero-GPU isolation of engine_options.h / src/core/engine_options/
 #      and http_transport.{h,cpp}, plus zero duplicate option-schema helpers/casts.
@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import fnmatch
 import pathlib
+import posixpath
 import re
 import sys
 import tempfile
@@ -89,6 +90,15 @@ ROUTER_DRAFTER_FNS = frozenset(
         "estimate_router_dflash2_bytes",
         "estimate_router_eagle3_bytes",
     }
+)
+
+SCOPE_INTERNAL_SUBPKGS = frozenset({"router", "fit", "jobs", "store"})
+SCOPE_INTERNAL_PATH_RE = re.compile(
+    r"(?:^|/)scope/(router|fit|jobs|store)/internal(?:/|$)"
+    r"|^(?:\.\./)*(router|fit|jobs|store)/internal(?:/|$)"
+)
+SCOPE_INTERNAL_FILE_RE = re.compile(
+    r"(?:^|/)scope_(router|fit|jobs|store)_internal\.h$"
 )
 
 FORBIDDEN_ZERO_GPU_INCLUDES = (
@@ -408,9 +418,10 @@ def check_no_thread_local_reply(
     if server_dir.is_dir():
         for ext in ("*.h", "*.cpp"):
             files.extend(server_dir.rglob(ext))
-    scope_server = root / "src" / "scope" / "scope_server.cpp"
-    if scope_server.is_file():
-        files.append(scope_server)
+    scope_dir = root / "src" / "scope"
+    if scope_dir.is_dir():
+        for ext in ("*.h", "*.cpp"):
+            files.extend(scope_dir.rglob(ext))
     for p in sorted(set(files)):
         rel = p.relative_to(root).as_posix()
         if rel in allowlist or not p.is_file():
@@ -578,6 +589,50 @@ def check_option_schema_dups(
             errs.append(f"{rel}:{ln}: forbidden static_cast<ExecMode> bridge: {txt}")
         for ln, txt in find_line_matches(code, gpu_cast_pat):
             errs.append(f"{rel}:{ln}: forbidden static_cast<GpuChoice> bridge: {txt}")
+    return errs
+
+
+def check_scope_internal_header_isolation(root: pathlib.Path) -> list[str]:
+    errs: list[str] = []
+    inc_re = re.compile(r'^\s*#\s*(?:include|import)\s*["<]([^">]+)[">]')
+    files: list[pathlib.Path] = []
+    for d in (root / "src", root / "apps"):
+        if not d.is_dir():
+            continue
+        for ext in ("*.h", "*.hpp", "*.c", "*.cc", "*.cpp", "*.m", "*.mm"):
+            files.extend(d.rglob(ext))
+
+    for p in sorted(set(files)):
+        rel = p.relative_to(root).as_posix()
+        rel_parts = rel.split("/")
+        includer_subpkg: str | None = None
+        if (
+            len(rel_parts) >= 4
+            and rel_parts[0] == "src"
+            and rel_parts[1] == "scope"
+            and rel_parts[2] in SCOPE_INTERNAL_SUBPKGS
+        ):
+            includer_subpkg = rel_parts[2]
+
+        code = strip_c_comments(p.read_text(encoding="utf-8"))
+        for ln, line in enumerate(code.splitlines(), start=1):
+            m = inc_re.match(line)
+            if not m:
+                continue
+            hdr = m.group(1).strip()
+            norm = posixpath.normpath(hdr.replace("\\", "/"))
+            targets: list[str] = []
+            pm = SCOPE_INTERNAL_PATH_RE.search(norm)
+            if pm:
+                targets.append(pm.group(1) or pm.group(2))
+            fm = SCOPE_INTERNAL_FILE_RE.search(norm)
+            if fm and fm.group(1) not in targets:
+                targets.append(fm.group(1))
+            for tgt_subpkg in targets:
+                if includer_subpkg != tgt_subpkg:
+                    errs.append(
+                        f"{rel}:{ln}: forbidden private scope/{tgt_subpkg} internal header include '{hdr}' outside src/scope/{tgt_subpkg}/"
+                    )
     return errs
 
 
@@ -1065,6 +1120,7 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
     errors.extend(check_no_mirrored_router_drafter_sizing(root))
     errors.extend(check_no_duplicate_auto_isq_ladder(root))
     errors.extend(check_no_duplicate_placement_solver(root))
+    errors.extend(check_scope_internal_header_isolation(root))
     errors.extend(check_centralized_bound_engine_options(root))
     return errors
 
@@ -1151,6 +1207,7 @@ def run_self_tests() -> None:
             errs.extend(check_no_mirrored_router_drafter_sizing(root, allowlist=frozenset()))
             errs.extend(check_no_duplicate_auto_isq_ladder(root))
             errs.extend(check_no_duplicate_placement_solver(root))
+            errs.extend(check_scope_internal_header_isolation(root))
             errs.extend(
                 check_centralized_bound_engine_options(root, min_cli_exposed=min_cli_exposed)
             )
@@ -1176,7 +1233,7 @@ def run_self_tests() -> None:
         )
     ) == []
 
-    # 1. thread_local CORS/reply globals rejected (across split src/server/** and scope_server.cpp).
+    # 1. thread_local CORS/reply globals rejected (across split src/server/** and src/scope/**).
     errs = check_all(with_file("src/server/server.cpp", "thread_local CorsReplyPolicy g_cors_reply_policy;\n"))
     assert len(errs) == 1 and "thread_local" in errs[0], errs
     errs = check_all(with_file("src/server/server_http_loop.cpp", "thread_local CorsReplyPolicy g_cors_reply_policy;\n"))
@@ -1187,6 +1244,10 @@ def run_self_tests() -> None:
     assert len(errs) == 1 and "src/server/routes/server_openai.cpp" in errs[0] and "thread_local" in errs[0], errs
     errs = check_all(with_file("src/scope/scope_server.cpp", "thread_local std::string g_scope_reply_origin;\n"))
     assert len(errs) == 1 and "thread_local" in errs[0], errs
+    errs = check_all(with_file("src/scope/scope_server_hooks.cpp", "thread_local std::string g_scope_reply_origin;\n"))
+    assert len(errs) == 1 and "src/scope/scope_server_hooks.cpp" in errs[0] and "thread_local" in errs[0], errs
+    errs = check_all(with_file("src/scope/router/scope_router.cpp", "thread_local std::string g_cors_origin;\n"))
+    assert len(errs) == 1 and "src/scope/router/scope_router.cpp" in errs[0] and "thread_local" in errs[0], errs
 
     # 2. Duplicate HTTP/auth/CORS/chunked definitions rejected.
     for sym in ("constant_time_equals", "verify_request_api_key", "parse_cors_origin_config", "read_http_request"):
@@ -1545,6 +1606,43 @@ def run_self_tests() -> None:
         )
     )
     assert len(errs) == 1 and "src/core/engine_options.cpp" in errs[0] and "exceeds limit (6)" in errs[0], errs
+
+    # 7. Scope subpackage internal-header isolation positive + negative checks.
+    scope_split_base = {
+        **base,
+        "src/scope/store/internal/scope_store_internal.h": "#pragma once\n",
+        "src/scope/router/internal/scope_router_internal.h": "#pragma once\n",
+        "src/scope/fit/internal/scope_fit_internal.h": "#pragma once\n",
+        "src/scope/jobs/internal/scope_jobs_internal.h": "#pragma once\n",
+        "src/scope/store/scope_store.cpp": '#include "scope/store/internal/scope_store_internal.h"\n',
+        "src/scope/router/scope_router.cpp": '#include "scope/router/internal/scope_router_internal.h"\n',
+        "src/scope/fit/scope_fit_corpus.cpp": '#include "scope/fit/internal/scope_fit_internal.h"\n',
+        "src/scope/jobs/scope_jobs_api.cpp": '#include "scope/jobs/internal/scope_jobs_internal.h"\n',
+        "src/scope/scope_router.h": '#pragma once\n/* #include "scope/router/internal/scope_router_internal.h" */\n',
+    }
+    assert check_all(scope_split_base) == []
+
+    def with_scope_split(rel: str, text: str) -> dict[str, str]:
+        out = dict(scope_split_base)
+        out[rel] = text
+        return out
+
+    errs = check_all(with_scope_split("src/scope/scope_router.h", '#include "scope/router/internal/scope_router_internal.h"\n'))
+    assert len(errs) == 1 and "src/scope/scope_router.h" in errs[0] and "scope/router" in errs[0], errs
+    errs = check_all(with_scope_split("src/scope/scope_server.cpp", base["src/scope/scope_server.cpp"] + '#include "scope/store/internal/scope_store_internal.h"\n'))
+    assert len(errs) == 1 and "src/scope/scope_server.cpp" in errs[0] and "scope/store" in errs[0], errs
+    errs = check_all(with_scope_split("src/scope/router/scope_router.cpp", '#include "scope/store/internal/scope_store_internal.h"\n'))
+    assert len(errs) == 1 and "src/scope/router/scope_router.cpp" in errs[0] and "scope/store" in errs[0], errs
+    errs = check_all(with_scope_split("src/scope/fit/scope_fit_corpus.cpp", '#include "scope/router/internal/scope_router_internal.h"\n'))
+    assert len(errs) == 1 and "src/scope/fit/scope_fit_corpus.cpp" in errs[0] and "scope/router" in errs[0], errs
+    errs = check_all(with_scope_split("src/scope/jobs/scope_jobs_api.cpp", '#include "scope/fit/internal/scope_fit_internal.h"\n'))
+    assert len(errs) == 1 and "src/scope/jobs/scope_jobs_api.cpp" in errs[0] and "scope/fit" in errs[0], errs
+    errs = check_all(with_scope_split("src/server/server.cpp", '#include "scope/jobs/internal/scope_jobs_internal.h"\n'))
+    assert len(errs) == 1 and "src/server/server.cpp" in errs[0] and "scope/jobs" in errs[0], errs
+    errs = check_all(with_scope_split("apps/cinder-serve/serve_main.cpp", base["apps/cinder-serve/serve_main.cpp"] + '#include "scope_router_internal.h"\n'))
+    assert len(errs) == 1 and "apps/cinder-serve/serve_main.cpp" in errs[0] and "scope_router_internal.h" in errs[0], errs
+    errs = check_all(with_scope_split("src/scope/scope_server.h", '#pragma once\n#include "internal/scope_fit_internal.h"\n'))
+    assert len(errs) == 1 and "src/scope/scope_server.h" in errs[0] and "scope_fit_internal.h" in errs[0], errs
 
 
 if SELF_TEST:
