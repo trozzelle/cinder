@@ -101,8 +101,11 @@ add_library(cinder_text STATIC
 target_link_libraries(cinder_text PUBLIC cinder_formats)
 
 # L3: src/fit
+include(src/fit/model_fit/sources.cmake)
+
 add_library(cinder_fit STATIC
-  src/fit/calibration.cpp src/fit/head_screen.cpp src/fit/model_fit.cpp
+  src/fit/calibration.cpp src/fit/head_screen.cpp
+  ${CINDER_MODEL_FIT_SRCS}
   src/fit/model_memory_geometry.cpp src/fit/quant_isq.cpp
 )
 target_link_libraries(cinder_fit PUBLIC cinder_text)
@@ -261,7 +264,6 @@ include(src/runtime/scheduler/sources.cmake)
 
 add_library(cinder_runtime STATIC
   ${CINDER_SCHEDULER_SPLIT_SRCS}
-  src/runtime/scheduler/scheduler_topology.cpp
   src/runtime/cache/prefix_disk_store.cpp
   src/runtime/cache/prefix_cache.cpp
   src/runtime/cache/kv_swap_store.cpp

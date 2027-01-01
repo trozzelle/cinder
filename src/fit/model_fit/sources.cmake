@@ -1,0 +1,10 @@
+set(CINDER_MODEL_FIT_SRCS
+  "${CMAKE_SOURCE_DIR}/src/fit/model_fit/drafter_fit.cpp"
+  "${CMAKE_SOURCE_DIR}/src/fit/model_fit/fit_hardware_and_format.cpp"
+  "${CMAKE_SOURCE_DIR}/src/fit/model_fit/fit_planner.cpp"
+  "${CMAKE_SOURCE_DIR}/src/fit/model_fit/footprint_inspect.cpp"
+  "${CMAKE_SOURCE_DIR}/src/fit/model_fit/partition_sizing.cpp"
+  "${CMAKE_SOURCE_DIR}/src/fit/model_fit/placement_disagg.cpp"
+  "${CMAKE_SOURCE_DIR}/src/fit/model_fit/placement_moe_cache.cpp"
+  "${CMAKE_SOURCE_DIR}/src/fit/model_fit/placement_split.cpp"
+)

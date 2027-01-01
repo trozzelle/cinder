@@ -7,9 +7,8 @@
 #   1. Single Metal bring-up owner (src/backend/metal/metal_runtime.{h,mm})
 #   2. Single HIP/CUDA bring-up owner (src/backend/hip/hip_runtime.{h,cpp})
 #   3. Single canonical ggml_type_index definition in src/quant/quant_format.h
-#   4. Zero-GPU transitive include isolation on src/fit/model_fit.{h,cpp},
-#      src/core/engine_{options,config}.h, src/core/cli_options.h,
-#      src/fit/model_memory_geometry.{h,cpp}, src/core/scope_capture.{h,cpp},
+#   4. Zero-GPU transitive include isolation on src/fit/**/*.{h,cpp},
+#      src/core/engine_{options,config}.h, src/backend/common/scope_capture.{h,cpp},
 #      and src/core/snapshot_disk_codec.{h,cpp}
 #   5. Zero dflash2 or eagle3 method declarations in src/backend/common/backend.h
 #   6. Single-entry SpecDrafter contract in src/runtime/spec/spec_drafter.h
@@ -301,19 +300,20 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
             )
 
     # Check 4: Zero-GPU transitive include isolation (ADR 0004 & ADR 0005)
-    for rel in (
-        "src/fit/model_fit.h",
-        "src/fit/model_fit.cpp",
+    zero_gpu_entries: list[str] = [
         "src/core/engine_options.h",
         "src/core/engine_config.h",
-        "src/fit/cli_options.h",
-        "src/fit/model_memory_geometry.h",
-        "src/fit/model_memory_geometry.cpp",
-        "src/backend/common/scope_capture.h",
-        "src/backend/common/scope_capture.cpp",
         "src/core/snapshot_disk_codec.h",
         "src/core/snapshot_disk_codec.cpp",
-    ):
+        "src/backend/common/scope_capture.h",
+        "src/backend/common/scope_capture.cpp",
+    ]
+    fit_dir = root / "src/fit"
+    if fit_dir.is_dir():
+        for path in sorted(fit_dir.rglob("*")):
+            if path.is_file() and path.suffix in (".h", ".cpp"):
+                zero_gpu_entries.append(path.relative_to(root).as_posix())
+    for rel in dict.fromkeys(zero_gpu_entries):
         if (root / rel).is_file():
             errors.extend(walk_zero_gpu_includes(root, rel))
 
@@ -451,56 +451,69 @@ def run_self_tests() -> None:
     )
     assert len(errs) == 1 and "direct dlopen()" in errs[0], errs
 
-    # Negative 4: transitive GPU/scheduler include or #import in model_fit.h
+    # Negative 4: transitive GPU/scheduler include or #import across src/fit/**/*.{h,cpp}
     errs = run_tree(
         {
             "src/fit/helper.h": '#include "backend.h"\n',
             "src/fit/model_fit.h": '#include "fit/helper.h"\n',
         }
     )
-    assert len(errs) == 1 and "forbidden GPU/scheduler include 'backend.h'" in errs[0], errs
+    assert any("src/fit/model_fit.h:" in e and "forbidden GPU/scheduler include 'backend.h'" in e for e in errs), errs
     errs = run_tree(
         {
             "src/fit/helper.h": "#include <macrdna/metal.h>\n",
             "src/fit/model_fit.h": '#include "fit/helper.h"\n',
         }
     )
-    assert len(errs) == 1 and "macrdna/metal.h" in errs[0], errs
+    assert any("src/fit/model_fit.h:" in e and "macrdna/metal.h" in e for e in errs), errs
     errs = run_tree(
         {
             "src/fit/helper.h": "#import <Metal/Metal.h>\n",
             "src/fit/model_fit.h": '#include "fit/helper.h"\n',
         }
     )
-    assert len(errs) == 1 and "Metal/Metal.h" in errs[0], errs
+    assert any("src/fit/model_fit.h:" in e and "Metal/Metal.h" in e for e in errs), errs
     errs = run_tree(
         {
             "src/fit/helper.h": "#include <hip/hip_runtime.h>\n",
             "src/fit/model_fit.h": '#include "fit/helper.h"\n',
         }
     )
-    assert len(errs) == 1 and "hip/hip_runtime.h" in errs[0], errs
+    assert any("src/fit/model_fit.h:" in e and "hip/hip_runtime.h" in e for e in errs), errs
     errs = run_tree(
         {
             "src/fit/helper.h": "#include <cuda_runtime.h>\n",
             "src/fit/model_fit.h": '#include "fit/helper.h"\n',
         }
     )
-    assert len(errs) == 1 and "cuda_runtime.h" in errs[0], errs
+    assert any("src/fit/model_fit.h:" in e and "cuda_runtime.h" in e for e in errs), errs
     errs = run_tree(
         {
             "src/fit/helper.h": "#import <objc/runtime.h>\n",
             "src/fit/model_fit.h": '#include "fit/helper.h"\n',
         }
     )
-    assert len(errs) == 1 and "objc/runtime.h" in errs[0], errs
+    assert any("src/fit/model_fit.h:" in e and "objc/runtime.h" in e for e in errs), errs
     errs = run_tree(
         {
             "src/fit/helper.h": "constexpr int n = 1'000;\n#include \"backend.h\"\n",
             "src/fit/model_fit.h": '#include "fit/helper.h"\n',
         }
     )
-    assert len(errs) == 1 and "forbidden GPU/scheduler include 'backend.h'" in errs[0], errs
+    assert any("src/fit/model_fit.h:" in e and "forbidden GPU/scheduler include 'backend.h'" in e for e in errs), errs
+    errs = run_tree(
+        {
+            "src/fit/model_fit/internal/model_fit_internal.h": '#include "backend.h"\n',
+            "src/fit/model_fit/split_foo.cpp": '#include "fit/model_fit/internal/model_fit_internal.h"\n',
+        }
+    )
+    assert any("split_foo.cpp: forbidden GPU/scheduler include 'backend.h'" in e for e in errs), errs
+    errs = run_tree(
+        {
+            "src/fit/model_fit/drafter_fit.cpp": "#include <macrdna/metal.h>\n",
+        }
+    )
+    assert len(errs) == 1 and "macrdna/metal.h" in errs[0], errs
 
     # Positive 5: comments/strings mentioning DFlash2/EAGLE3 in backend.h are allowed
     assert (

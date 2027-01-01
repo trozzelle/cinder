@@ -22,4 +22,12 @@ set(CINDER_SCHEDULER_SPLIT_SRCS
   src/runtime/scheduler/scheduler_slots.cpp
   src/runtime/scheduler/scheduler_spec.cpp
   src/runtime/scheduler/scheduler_spec_batched.cpp
+  src/runtime/scheduler/scheduler_topology.cpp
+  src/runtime/scheduler/topology_disagg_exec.cpp
+  src/runtime/scheduler/topology_disagg_worker.cpp
+  src/runtime/scheduler/topology_expert_split.cpp
+  src/runtime/scheduler/topology_layer_split_exec.cpp
+  src/runtime/scheduler/topology_layer_split_pipe.cpp
+  src/runtime/scheduler/topology_layer_split_worker.cpp
+  src/runtime/scheduler/topology_single.cpp
 )
