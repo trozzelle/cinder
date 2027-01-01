@@ -378,6 +378,13 @@ struct HipQuantOps {
 				     const HipWeight &gate,
 				     const HipWeight &up,
 				     void *out) = nullptr;
+
+	/*
+	 * Optional fine-grained embedding admission predicate (nullable). When non-null,
+	 * HipQuantRegistry::supports_embed() calls it after confirming launch_embed != nullptr;
+	 * when null, supports_embed() returns (launch_embed != nullptr).
+	 */
+	bool (*supports_embed)(const void *state, const HipWeight &w) = nullptr;
 };
 
 class HipQuantRegistry {
@@ -397,6 +404,8 @@ public:
 
 	const HipQuantOps *find(WeightFormat fmt) const;
 	int validate_bundle(const WeightBundle &wb, uint32_t K, uint32_t R, bool is_expert) const;
+	bool supports_embed(const HipWeight &w) const;
+	bool supports_embed_bundle(const WeightBundle &wb, uint32_t K, uint32_t R) const;
 	bool supports_grouped_moe(WeightFormat fmt) const;
 	/* True when gate/up/down share one grouped-capable format and the format accepts this layer. */
 	bool supports_grouped_moe_layer(const HipExpertWeight &gate,

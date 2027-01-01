@@ -43,6 +43,8 @@ cinder_add_test(
     backend/hip_mock/hip_mock_phi3.cpp
     backend/hip_mock/hip_mock_quant_dispatch.cpp
     backend/hip_mock/hip_mock_quant_ggml_mlx.cpp
+    backend/hip_mock/hip_mock_slice_plan.cpp
+    backend/hip_mock/hip_mock_slice_plan_lora.cpp
     backend/hip_mock/hip_mock_stage1b_prefill.cpp
     backend/hip_mock/hip_mock_swa_ring_and_rope.cpp
     backend/hip_mock/hip_mock_synth_gguf.cpp

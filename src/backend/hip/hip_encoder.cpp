@@ -189,13 +189,34 @@ int HipBackend::run_bidir_layers_hip(uint32_t layer_start, uint32_t layer_end, u
 				return rc;
 			attn_in = x_norm_buf_;
 		}
-		if ((rc = launch_matmul_fp32(attn_in, n_tokens, lw.attn_q, lw.attn_q_bias,
-		                             q_raw_buf_)) != 0 ||
-		    (rc = launch_matmul_fp32(attn_in, n_tokens, lw.attn_k, lw.attn_k_bias,
-		                             k_buf_)) != 0 ||
-		    (rc = launch_matmul_fp32(attn_in, n_tokens, lw.attn_v, lw.attn_v_bias,
-		                             v_buf_)) != 0)
+		if (lw.has_fused_qkv) {
+			if (!fused_qkv_buf_ || !fn_split_qkv_)
+				return -EINVAL;
+			const uint32_t q_dim = H * HD;
+			const uint32_t kv_dim = KV * HD;
+			rc = launch_matmul_fp32(attn_in, n_tokens, lw.attn_qkv_full,
+			                        lw.attn_qkv_bias, fused_qkv_buf_);
+			if (rc != 0)
+				return rc;
+			const uint64_t total = static_cast<uint64_t>(n_tokens) *
+			                       (static_cast<uint64_t>(q_dim) +
+			                        2ull * static_cast<uint64_t>(kv_dim));
+			if (total > 0u) {
+				const unsigned int grid_x =
+					static_cast<unsigned int>((total + 255ull) / 256ull);
+				rc = launch(fn_split_qkv_, grid_x, 1u, 256u, 0u, fused_qkv_buf_,
+				            q_raw_buf_, k_buf_, v_buf_, n_tokens, q_dim, kv_dim);
+				if (rc != 0)
+					return rc;
+			}
+		} else if ((rc = launch_matmul_fp32(attn_in, n_tokens, lw.attn_q, lw.attn_q_bias,
+		                                    q_raw_buf_)) != 0 ||
+		           (rc = launch_matmul_fp32(attn_in, n_tokens, lw.attn_k, lw.attn_k_bias,
+		                                    k_buf_)) != 0 ||
+		           (rc = launch_matmul_fp32(attn_in, n_tokens, lw.attn_v, lw.attn_v_bias,
+		                                    v_buf_)) != 0) {
 			return rc;
+		}
 		if (lw.attn_q_norm_w &&
 		    (rc = launch_rmsnorm(q_raw_buf_, 0u, lw.attn_q_norm_w, q_raw_buf_, n_tokens * H,
 		                         HD, cfg_.rms_eps)) != 0)

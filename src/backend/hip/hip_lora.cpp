@@ -16,6 +16,7 @@
 #include <vector>
 #include "backend/hip/hip_runtime.h"
 #include "formats/lora.h"
+#include "formats/lora_bind.h"
 
 namespace cinder::hip_internal
 {
@@ -87,136 +88,96 @@ int HipBackend::load_lora_adapter(uint32_t adapter_id, const LoraAdapter &adapte
 	};
 
 	for (const LoraTensor &t : adapter.tensors) {
+		const bool valid_layer_idx =
+			(t.key.layer_idx >= 0 &&
+		         static_cast<uint32_t>(t.key.layer_idx) < cfg_.n_layers);
 		if (t.key.target == LoraTarget::LmHead) {
-			if (!has_head_ || !lm_head_.valid())
+			if (experts_only_ || !has_head_ || !lm_head_.valid())
 				continue;
-		} else {
-			if (experts_only_ || t.key.layer_idx < 0 ||
-			    static_cast<uint32_t>(t.key.layer_idx) < layer_start_ ||
-			    static_cast<uint32_t>(t.key.layer_idx) >= layer_end_) {
-				continue;
-			}
-		}
-
-		const HipLayerWeights *layer_w = nullptr;
-		bool fused_qkv = false;
-		bool fused_gu = false;
-		bool fused_qkvz = false;
-		if (t.key.layer_idx >= 0) {
-			layer_w = &layers_[static_cast<size_t>(t.key.layer_idx) - layer_start_];
-			fused_qkv = layer_w->attn_qkv_full.valid();
-			fused_gu = layer_w->ffn_gate_up.valid();
-			fused_qkvz = layer_w->has_fused_qkvz && layer_w->attn_qkvz.valid();
-		}
-		ResolvedLoraTarget resolved{};
-		if (!resolve_lora_target_for_model(t, cfg_, fused_qkv, fused_gu, resolved, err,
-		                                   fused_qkvz))
-			return -EINVAL;
-
-		/* Bidirectional encoders (ModernBERT) split fused Wqkv at upload into attn_q/k/v. */
-		if (t.key.target == LoraTarget::AttnQkv && layer_w &&
-		    cfg_.layer_kind(static_cast<uint32_t>(t.key.layer_idx)) ==
-		            LayerKind::FullAttention &&
-		    !layer_w->attn_qkv_full.valid() && layer_w->attn_q.valid() &&
-		    layer_w->attn_k.valid() && layer_w->attn_v.valid()) {
-			if (t.rank == 0u || t.in_dim == 0u || t.out_dim == 0u ||
-			    t.a_f16.size() != static_cast<size_t>(t.rank) * t.in_dim ||
-			    t.b_f16.size() != static_cast<size_t>(t.out_dim) * t.rank) {
-				if (err) {
-					*err = "LoRA payload size mismatch for '" +
-					       t.canonical_name + "'";
-				}
-				return -EINVAL;
-			}
-			const uint64_t split_out = static_cast<uint64_t>(layer_w->attn_q.R) +
-			                           layer_w->attn_k.R + layer_w->attn_v.R;
-			if (layer_w->attn_q.K != t.in_dim || layer_w->attn_k.K != t.in_dim ||
-			    layer_w->attn_v.K != t.in_dim || t.out_dim != split_out) {
-				if (err) {
-					*err = "LoRA shape mismatch for split Wqkv '" +
-					       t.canonical_name +
-					       "' (adapter in=" + std::to_string(t.in_dim) +
-					       " out=" + std::to_string(t.out_dim) +
-					       ", base in=" + std::to_string(layer_w->attn_q.K) +
-					       " out=" + std::to_string(split_out) + ")";
-				}
-				return -EINVAL;
-			}
-			if (!std::isfinite(t.base_scale)) {
-				if (err) {
-					*err = "LoRA base_scale is not finite for '" +
-					       t.canonical_name + "'";
-				}
-				return -EINVAL;
-			}
-			const LoraTarget split_targets[3] = {
-				LoraTarget::AttnQ,
-				LoraTarget::AttnK,
-				LoraTarget::AttnV,
-			};
-			const HipWeight *const split_weights[3] = {
-				&layer_w->attn_q,
-				&layer_w->attn_k,
-				&layer_w->attn_v,
-			};
-			size_t row_off = 0u;
-			for (int si = 0; si < 3; si++) {
-				const uint32_t out_d = split_weights[si]->R;
-				const size_t b_elems = static_cast<size_t>(out_d) * t.rank;
-				rc = upload_target(LoraSlotKey{t.key.layer_idx, split_targets[si]},
-				                   t.in_dim, out_d, 0u, t.rank, t.base_scale,
-				                   t.a_f16.data(), t.a_f16.size(),
-				                   t.b_f16.data() + row_off * t.rank, b_elems,
-				                   t.canonical_name);
-				if (rc != 0)
-					return rc;
-				row_off += out_d;
-			}
+		} else if (t.key.target != LoraTarget::AttnKvB && valid_layer_idx &&
+		           (experts_only_ ||
+		            static_cast<uint32_t>(t.key.layer_idx) < layer_start_ ||
+		            static_cast<uint32_t>(t.key.layer_idx) >= layer_end_)) {
 			continue;
 		}
 
-		const HipWeight *base = find_loaded_base_weight(resolved.base_key);
-		if (!base || !base->valid()) {
-			if (err) {
-				*err = "LoRA target '" + t.canonical_name +
-				       "' does not match a loaded projection on HIP "
-				       "backend";
+		bool fused_qkv = false;
+		bool fused_gu = false;
+		bool fused_qkvz = false;
+		bool fused_ba = false;
+		const HipLayerWeights *lw_ptr = nullptr;
+		if (valid_layer_idx && static_cast<uint32_t>(t.key.layer_idx) >= layer_start_ &&
+		    static_cast<uint32_t>(t.key.layer_idx) < layer_end_) {
+			lw_ptr = &layers_[static_cast<size_t>(t.key.layer_idx) - layer_start_];
+			fused_qkv = lw_ptr->attn_qkv_full.valid();
+			fused_gu = lw_ptr->ffn_gate_up.valid();
+			fused_qkvz = lw_ptr->has_fused_qkvz && lw_ptr->attn_qkvz.valid();
+			fused_ba = lw_ptr->has_fused_ba && lw_ptr->ssm_ba.valid();
+		}
+		LayerProjectionLayout layout = make_layer_projection_layout(
+			cfg_, t.key.layer_idx, fused_qkv, fused_gu, fused_qkvz, fused_ba);
+		if (lw_ptr) {
+			const uint32_t lid = static_cast<uint32_t>(t.key.layer_idx);
+			if (!layout.is_linear_attn &&
+			    cfg_.layer_kind(lid) == LayerKind::FullAttention &&
+			    !lw_ptr->mla_q.valid()) {
+				if (fused_qkv && static_cast<uint64_t>(lw_ptr->attn_qkv_full.R) >
+				                         2ull * layout.kv_dim) {
+					layout.q_dim = static_cast<uint32_t>(
+						static_cast<uint64_t>(lw_ptr->attn_qkv_full.R) -
+						2ull * layout.kv_dim);
+				} else if (!fused_qkv && lw_ptr->attn_q.valid()) {
+					layout.q_dim = lw_ptr->attn_q.R;
+				}
 			}
-			return -EINVAL;
-		}
-		if (t.rank == 0u || t.in_dim == 0u || resolved.out_dim == 0u ||
-		    t.a_f16.size() != static_cast<size_t>(t.rank) * t.in_dim ||
-		    t.b_f16.size() != static_cast<size_t>(resolved.out_dim) * t.rank) {
-			if (err) {
-				*err = "LoRA payload size mismatch for '" + t.canonical_name + "'";
+			if (fused_gu && lw_ptr->ffn_gate_up.R >= 2u &&
+			    (lw_ptr->ffn_gate_up.R & 1u) == 0u) {
+				layout.d_ff = lw_ptr->ffn_gate_up.R / 2u;
+			} else if (!fused_gu && lw_ptr->ffn_up.valid()) {
+				layout.d_ff = lw_ptr->ffn_up.R;
+			} else if (!fused_gu && lw_ptr->ffn_gate.valid()) {
+				layout.d_ff = lw_ptr->ffn_gate.R;
 			}
-			return -EINVAL;
 		}
-		if (base->K != t.in_dim ||
-		    static_cast<uint64_t>(resolved.out_offset) + resolved.out_dim > base->R) {
-			if (err) {
-				*err = "LoRA shape mismatch for '" + t.canonical_name +
-				       "' (adapter in=" + std::to_string(t.in_dim) +
-				       " out=" + std::to_string(t.out_dim) +
-				       " off=" + std::to_string(resolved.out_offset) +
-				       ", base in=" + std::to_string(base->K) +
-				       " out=" + std::to_string(base->R) + ")";
-			}
-			return -EINVAL;
-		}
-		if (!std::isfinite(t.base_scale)) {
-			if (err)
-				*err = "LoRA base_scale is not finite for '" + t.canonical_name +
-				       "'";
-			return -EINVAL;
-		}
-
-		rc = upload_target(resolved.base_key, t.in_dim, resolved.out_dim,
-		                   resolved.out_offset, t.rank, t.base_scale, t.a_f16.data(),
-		                   t.a_f16.size(), t.b_f16.data(), t.b_f16.size(),
-		                   t.canonical_name);
+		std::vector<BoundLoraSlice> slices;
+		rc = resolve_lora_bindings_for_tensor(t, layout, slices, err);
 		if (rc != 0)
 			return rc;
+
+		for (const BoundLoraSlice &sl : slices) {
+			const HipWeight *base = find_loaded_base_weight(sl.base_key);
+			if (!base || !base->valid()) {
+				if (err) {
+					*err = "LoRA target '" + t.canonical_name +
+					       "' does not match a loaded projection on HIP "
+					       "backend";
+				}
+				return -EINVAL;
+			}
+			if (sl.in_dim == 0u || sl.out_dim == 0u || base->K != sl.in_dim ||
+			    static_cast<uint64_t>(sl.out_offset) + sl.out_dim > base->R ||
+			    static_cast<uint64_t>(sl.b_row_offset) + sl.out_dim > t.out_dim) {
+				if (err) {
+					*err = "LoRA shape mismatch for '" + t.canonical_name +
+					       "' (adapter in=" + std::to_string(sl.in_dim) +
+					       " out=" + std::to_string(sl.out_dim) +
+					       " off=" + std::to_string(sl.out_offset) +
+					       ", base in=" + std::to_string(base->K) +
+					       " out=" + std::to_string(base->R) + ")";
+				}
+				return -EINVAL;
+			}
+
+			const size_t b_off =
+				static_cast<size_t>(sl.b_row_offset) * static_cast<size_t>(t.rank);
+			const size_t b_elems =
+				static_cast<size_t>(sl.out_dim) * static_cast<size_t>(t.rank);
+			rc = upload_target(sl.base_key, sl.in_dim, sl.out_dim, sl.out_offset,
+			                   t.rank, t.base_scale, t.a_f16.data(), t.a_f16.size(),
+			                   t.b_f16.data() + b_off, b_elems, t.canonical_name);
+			if (rc != 0)
+				return rc;
+		}
 	}
 
 	/* Pre-allocate scratch for the prospective active rank before mutating state. */
@@ -408,11 +369,13 @@ void HipBackend::tag_model_lora_keys()
 		tag_weight_lora_key(lw.attn_output, LoraSlotKey{l, LoraTarget::AttnO});
 		if (lw.attn_qkv_full.valid())
 			tag_weight_lora_key(lw.attn_qkv_full, LoraSlotKey{l, LoraTarget::AttnQkv});
-		else if (lw.has_fused_qkvz && lw.attn_qkvz.valid())
-			tag_weight_lora_key(lw.attn_qkvz, LoraSlotKey{l, LoraTarget::AttnQkv});
 		else
 			tag_weight_lora_key(lw.attn_qkv, LoraSlotKey{l, LoraTarget::AttnQkv});
+		tag_weight_lora_key(lw.attn_qkvz, LoraSlotKey{l, LoraTarget::AttnQkvz});
 		tag_weight_lora_key(lw.attn_gate, LoraSlotKey{l, LoraTarget::AttnGate});
+		tag_weight_lora_key(lw.ssm_ba, LoraSlotKey{l, LoraTarget::SsmBa});
+		tag_weight_lora_key(lw.ssm_beta, LoraSlotKey{l, LoraTarget::SsmBeta});
+		tag_weight_lora_key(lw.ssm_alpha, LoraSlotKey{l, LoraTarget::SsmAlpha});
 		tag_weight_lora_key(lw.mla_q_a, LoraSlotKey{l, LoraTarget::AttnQA});
 		tag_weight_lora_key(lw.mla_q_b, LoraSlotKey{l, LoraTarget::AttnQB});
 		tag_weight_lora_key(lw.mla_kv_a, LoraSlotKey{l, LoraTarget::AttnKvAMqa});
@@ -447,9 +410,9 @@ const HipWeight *HipBackend::find_loaded_base_weight(LoraSlotKey key) const
 	case LoraTarget::AttnQkv:
 		if (lw.attn_qkv_full.valid())
 			return &lw.attn_qkv_full;
-		if (lw.has_fused_qkvz && lw.attn_qkvz.valid())
-			return &lw.attn_qkvz;
 		return lw.attn_qkv.valid() ? &lw.attn_qkv : nullptr;
+	case LoraTarget::AttnQkvz:
+		return lw.attn_qkvz.valid() ? &lw.attn_qkvz : nullptr;
 	case LoraTarget::AttnGate:
 		return lw.attn_gate.valid() ? &lw.attn_gate : nullptr;
 	case LoraTarget::AttnQA:
@@ -468,10 +431,12 @@ const HipWeight *HipBackend::find_loaded_base_weight(LoraSlotKey key) const
 		return lw.ffn_gate_up.valid() ? &lw.ffn_gate_up : nullptr;
 	case LoraTarget::SsmOut:
 		return lw.ssm_out.valid() ? &lw.ssm_out : nullptr;
-	case LoraTarget::AttnQkvz:
 	case LoraTarget::SsmBa:
+		return lw.ssm_ba.valid() ? &lw.ssm_ba : nullptr;
 	case LoraTarget::SsmBeta:
+		return lw.ssm_beta.valid() ? &lw.ssm_beta : nullptr;
 	case LoraTarget::SsmAlpha:
+		return lw.ssm_alpha.valid() ? &lw.ssm_alpha : nullptr;
 	case LoraTarget::AttnKvB:
 	case LoraTarget::LmHead:
 	case LoraTarget::Unknown:

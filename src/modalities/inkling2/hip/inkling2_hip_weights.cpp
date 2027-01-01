@@ -358,9 +358,28 @@ int Inkling2HipBackend::upload_model(const Inkling2Weights &w)
 		}
 	}
 
+	if (has_embed_) {
+		if (w.token_embd.ndims < 2u || w.token_embd.dims[0] == 0u ||
+		    w.token_embd.dims[1] == 0u ||
+		    w.token_embd.dims[0] > std::numeric_limits<uint32_t>::max() ||
+		    w.token_embd.dims[1] > std::numeric_limits<uint32_t>::max())
+			return -EINVAL;
+		WeightBundle emb_wb = weight_bundle_from_tensor_view(w.token_embd);
+		emb_wb.materialized = false;
+		const uint32_t emb_k = static_cast<uint32_t>(w.token_embd.dims[0]);
+		const uint32_t emb_r = static_cast<uint32_t>(w.token_embd.dims[1]);
+		const int vrc = quant_registry_.validate_bundle(emb_wb, emb_k, emb_r, false);
+		if (vrc != 0)
+			return vrc;
+		if (!quant_registry_.supports_embed_bundle(emb_wb, emb_k, emb_r))
+			return -ENOTSUP;
+	}
+
 	int rc = 0;
 	if (has_embed_) {
 		rc = upload_matrix(w.token_embd, token_embd_);
+		if (rc == 0 && !quant_registry_.supports_embed(token_embd_))
+			rc = -ENOTSUP;
 		if (rc == 0)
 			rc = upload_vec(w.token_embd_norm, token_embd_norm_);
 	}

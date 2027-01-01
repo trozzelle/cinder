@@ -210,12 +210,6 @@ uint64_t awq_gptq_gidx_stride(const HipExpertWeight &w)
 /* Launchers                                                                  */
 /* -------------------------------------------------------------------------- */
 
-int awq_gptq_hip_launch_embed(const void *, const HipQuantLaunchCtx &, const HipWeight &, void *,
-                              void *, uint32_t, uint32_t, int32_t)
-{
-	return -ENOTSUP;
-}
-
 int awq_gptq_hip_launch_matmul(const void *state, const HipQuantLaunchCtx &lc, void *x,
                                uint32_t n_tokens, const HipWeight &w, void *bias, void *y)
 {
@@ -541,7 +535,7 @@ const HipQuantOps kAwqGptqHipOps = {
 	&awq_gptq_hip_load_functions,
 	&awq_gptq_hip_reset,
 	&awq_gptq_hip_validate_bundle,
-	&awq_gptq_hip_launch_embed,
+	nullptr, /* launch_embed */
 	&awq_gptq_hip_launch_matmul,
 	&awq_gptq_hip_launch_moe_gate_up,
 	&awq_gptq_hip_launch_moe_down,

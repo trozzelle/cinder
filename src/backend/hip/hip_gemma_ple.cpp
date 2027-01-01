@@ -275,11 +275,22 @@ int HipBackend::compute_and_upload_gemma4_ple(const int32_t *token_ids, uint32_t
 		}
 	}
 
+	if (!gemma4_ple_model_proj_is_fused_ && gemma4_ple_model_proj_layers_.size() != n_local)
+		return -EINVAL;
 	const bool has_norm_w = (gemma4_ple_proj_norm_w_.size() == ple_d);
 	std::vector<float> pr(ple_d);
+	const WeightBundle fused_proj_b =
+		gemma4_ple_model_proj_is_fused_
+			? weight_bundle_from_tensor_view(gemma4_ple_model_proj_fused_)
+			: WeightBundle{};
 	for (uint32_t i = 0u; i < n_local; i++) {
 		const WeightBundle proj_b =
-			weight_bundle_from_tensor_view(gemma4_ple_model_proj_layers_[i]);
+			gemma4_ple_model_proj_is_fused_
+				? fused_proj_b
+				: weight_bundle_from_tensor_view(gemma4_ple_model_proj_layers_[i]);
+		const uint64_t row_base = gemma4_ple_model_proj_is_fused_
+		                                  ? static_cast<uint64_t>(layer_start_ + i) * ple_d
+		                                  : 0ull;
 		for (uint32_t t = 0u; t < n_tokens; t++) {
 			if (batched ? scope_disable_lookup_item(t) : scope_disable_lookup_slot())
 				continue;
@@ -287,7 +298,8 @@ int HipBackend::compute_and_upload_gemma4_ple(const int32_t *token_ids, uint32_t
 			float ss = 0.0f;
 			for (uint32_t r = 0u; r < ple_d; r++) {
 				const float v =
-					dot_weight_row(proj_b, static_cast<uint64_t>(r), erow, d) *
+					dot_weight_row(proj_b, row_base + static_cast<uint64_t>(r),
+				                       erow, d) *
 					inv_sqrt_d;
 				pr[r] = v;
 				ss += v * v;

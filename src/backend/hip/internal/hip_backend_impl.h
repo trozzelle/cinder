@@ -32,6 +32,7 @@
 #include "backend/common/kv_block_pool.h"
 #include "backend/hip/hip_runtime.h"
 #include "formats/lora.h"
+#include "quant/quant_slice_plan.h"
 
 namespace cinder::hip_internal
 {
@@ -321,8 +322,13 @@ private:
 	                       uint32_t pos);
 	void invalidate_graphs();
 	int materialize_weight_bundle(const TensorView &tv, WeightBundle &wb);
+	int upload_validated_bundle(const WeightBundle &wb, uint32_t K, uint32_t R,
+	                            const size_t *plane_bytes, HipWeight &out);
 	int upload_matrix_bundle(const WeightBundle &wb, uint32_t K, uint32_t R, HipWeight &out);
 	int upload_matrix_weight(const TensorView &tv, HipWeight &out);
+	int upload_matrix_row_ranges_impl(const TensorView &tv, const uint32_t *rows,
+	                                  uint32_t n_slices, HipWeight *const *outs,
+	                                  WeightBundle *out_wb, SlicePlanStatus *out_status);
 	int upload_matrix_row_ranges(const TensorView &tv, const uint32_t *rows, uint32_t n_slices,
 	                             HipWeight *const *outs);
 	int upload_matrix_split_rows(const TensorView &tv, uint32_t rows_a, uint32_t rows_b,
@@ -680,6 +686,10 @@ private:
 	void scope_record_writes_and_lens(uint32_t layer, const std::vector<float> &h_before,
 	                                  const std::vector<float> &h_after, uint32_t n_tokens,
 	                                  bool batched) const;
+
+	TensorView gemma4_ple_model_proj_fused_{};
+	bool gemma4_ple_model_proj_is_fused_ = false;
+	mutable std::vector<std::vector<uint8_t>> moe_bias_plane_scratch_;
 };
 
 } /* namespace cinder::hip_internal */

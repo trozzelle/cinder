@@ -192,11 +192,6 @@ int fitq_hip_prepare_format(void *state, const HipQuantDeviceOps *dev_ops)
 /* Bundle reconstruction, validation & shared launch helpers                  */
 /* -------------------------------------------------------------------------- */
 
-int fitq_hip_validate_bundle(const WeightBundle &wb, uint32_t K, uint32_t R, bool is_expert)
-{
-	return fitq_validate_bundle(wb, K, R, is_expert);
-}
-
 template <typename W>
 WeightBundle fitq_bundle_common(const W &w)
 {
@@ -381,14 +376,20 @@ unsigned int fitq_grouped_rotate_grid_x(uint64_t max_rows)
 /* Launchers                                                                  */
 /* -------------------------------------------------------------------------- */
 
-int fitq_hip_launch_embed(const void *state,
-			  const HipQuantLaunchCtx &lc,
-			  const HipWeight &emb,
-			  void *token_ids_buf,
-			  void *out_ptr,
-			  uint32_t n_tokens,
-			  uint32_t d_model,
-			  int32_t single_tok_id)
+bool fitq_kind_supports_embed(FitqKind kind)
+{
+	return kind == FitqKind::Int8Row || kind == FitqKind::PackedRow;
+}
+
+bool fitq_hip_supports_embed(const void *, const HipWeight &w)
+{
+	FitqGeom g{};
+	return fitq_check_matrix(w, g) == 0 && fitq_kind_supports_embed(g.kind);
+}
+
+int fitq_hip_launch_embed(const void *state, const HipQuantLaunchCtx &lc, const HipWeight &emb,
+                          void *token_ids_buf, void *out_ptr, uint32_t n_tokens, uint32_t d_model,
+                          int32_t single_tok_id)
 {
 	if (n_tokens == 0u || d_model == 0u)
 		return 0;
@@ -396,21 +397,21 @@ int fitq_hip_launch_embed(const void *state,
 		return -EINVAL;
 	const auto &st = *static_cast<const FitqHipState *>(state);
 
-	FitqGeom  g{};
+	FitqGeom g{};
 	const int rc = fitq_check_matrix(emb, g);
 	if (rc != 0)
 		return rc;
 	if (d_model != emb.K)
 		return -EINVAL;
-	if (g.kind != FitqKind::Int8Row && g.kind != FitqKind::PackedRow)
+	if (!fitq_kind_supports_embed(g.kind))
 		return -ENOTSUP;
 
 	void *tok_ptr = token_ids_buf ? token_ids_buf : lc.dummy_buf;
 	if (!tok_ptr)
 		return -EINVAL;
 
-	void    *w_buf      = emb.bufs[0];
-	void    *s_buf      = emb.bufs[1];
+	void *w_buf = emb.bufs[0];
+	void *s_buf = emb.bufs[1];
 	uint32_t vocab_size = emb.R;
 	const unsigned int gx = (d_model + 255u) / 256u;
 
@@ -418,25 +419,21 @@ int fitq_hip_launch_embed(const void *state,
 		if (!st.fn_embed_int8row)
 			return -EINVAL;
 		uint32_t w_rb = emb.row_bytes[0];
-		void *params[] = {
-			&tok_ptr, &w_buf, &s_buf, &out_ptr,
-			&n_tokens, &d_model, &vocab_size, &w_rb, &single_tok_id
-		};
+		void *params[] = {&tok_ptr, &w_buf,      &s_buf, &out_ptr,      &n_tokens,
+		                  &d_model, &vocab_size, &w_rb,  &single_tok_id};
 		return lc.launch_kernel(lc.ctx, st.fn_embed_int8row, gx, n_tokens, 1u,
-					kFitqRotThreads, 1u, 1u, 0u, params);
+		                        kFitqRotThreads, 1u, 1u, 0u, params);
 	}
 
 	if (!st.fn_embed_packedrow)
 		return -EINVAL;
 	uint32_t row_words = g.row_words;
-	uint32_t code_u32  = static_cast<uint32_t>(g.code);
-	float    unit_f32  = g.unit_f32;
-	void *params[] = {
-		&tok_ptr, &w_buf, &s_buf, &out_ptr,
-		&n_tokens, &d_model, &vocab_size, &row_words, &code_u32, &unit_f32, &single_tok_id
-	};
-	return lc.launch_kernel(lc.ctx, st.fn_embed_packedrow, gx, n_tokens, 1u,
-				64u, 1u, 1u, 0u, params);
+	uint32_t code_u32 = static_cast<uint32_t>(g.code);
+	float unit_f32 = g.unit_f32;
+	void *params[] = {&tok_ptr,    &w_buf,     &s_buf,    &out_ptr,  &n_tokens,     &d_model,
+	                  &vocab_size, &row_words, &code_u32, &unit_f32, &single_tok_id};
+	return lc.launch_kernel(lc.ctx, st.fn_embed_packedrow, gx, n_tokens, 1u, 64u, 1u, 1u, 0u,
+	                        params);
 }
 
 int fitq_hip_launch_matmul(const void *state,
@@ -1159,7 +1156,7 @@ const HipQuantOps kFitqHipOps = {
 	"fitq",
 	&fitq_hip_load_functions,
 	&fitq_hip_reset,
-	&fitq_hip_validate_bundle,
+	&fitq_validate_bundle,
 	&fitq_hip_launch_embed,
 	&fitq_hip_launch_matmul,
 	&fitq_hip_launch_moe_gate_up,
@@ -1172,6 +1169,9 @@ const HipQuantOps kFitqHipOps = {
 	nullptr, /* supports_grouped_moe_situ_layer */
 	&fitq_hip_max_grouped_moe_rows,
 	&fitq_hip_prepare_format,
+	nullptr, /* launch_matmul_blocks */
+	nullptr, /* launch_gate_up_swiglu */
+	&fitq_hip_supports_embed,
 };
 
 } /* namespace */

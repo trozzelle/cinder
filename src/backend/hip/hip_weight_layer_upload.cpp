@@ -121,24 +121,56 @@ int HipBackend::upload_layer(const LayerWeightManifest &m, HipLayerWeights &lw)
 		lw.has_output_gate = m.full_attn.has_output_gate;
 		if (m.full_attn.qkv) {
 			if (cfg_.is_bidirectional()) {
-				/* Fused Wqkv / bias (ModernBERT): split into the Q, K and V projections. */
+				/* Fused Wqkv / bias (ModernBERT): split into Q, K, V or retain fused on -ENOTSUP. */
 				const uint32_t qd = cfg_.n_heads * cfg_.head_dim;
 				const uint32_t kvd = cfg_.n_kv_heads * cfg_.head_dim;
 				const uint32_t rows[3] = {qd, kvd, kvd};
 				HipWeight *const outs[3] = {&lw.attn_q, &lw.attn_k, &lw.attn_v};
-				if ((rc = upload_matrix_row_ranges(*m.full_attn.qkv, rows, 3u,
-				                                   outs)) != 0 ||
-				    (rc = upload_matrix_weight(*m.full_attn.output,
-				                               lw.attn_output)) != 0)
-					return rc;
-				if (m.full_attn.qkv_bias) {
-					const size_t counts[3] = {qd, kvd, kvd};
-					void **const bias_outs[3] = {
-						&lw.attn_q_bias, &lw.attn_k_bias, &lw.attn_v_bias};
-					if ((rc = upload_f32_split_ranges(m.full_attn.qkv_bias,
-					                                  counts, 3u, bias_outs)) !=
-					    0)
+				WeightBundle qkv_wb{};
+				SlicePlanStatus qkv_status = SlicePlanStatus::HardError;
+				rc = upload_matrix_row_ranges_impl(*m.full_attn.qkv, rows, 3u, outs,
+				                                   &qkv_wb, &qkv_status);
+				if (rc == 0) {
+					if ((rc = upload_matrix_weight(*m.full_attn.output,
+					                               lw.attn_output)) != 0)
 						return rc;
+					if (m.full_attn.qkv_bias) {
+						const size_t counts[3] = {qd, kvd, kvd};
+						void **const bias_outs[3] = {&lw.attn_q_bias,
+						                             &lw.attn_k_bias,
+						                             &lw.attn_v_bias};
+						if ((rc = upload_f32_split_ranges(
+							     m.full_attn.qkv_bias, counts, 3u,
+							     bias_outs)) != 0)
+							return rc;
+					}
+				} else if (qkv_status == SlicePlanStatus::Unsliceable) {
+					const uint64_t total_qkv =
+						static_cast<uint64_t>(qd) + 2ull * kvd;
+					if (m.full_attn.qkv->ndims < 2u ||
+					    m.full_attn.qkv->dims[1] != total_qkv ||
+					    total_qkv > std::numeric_limits<uint32_t>::max())
+						return -EINVAL;
+					if ((rc = upload_matrix_bundle(
+						     qkv_wb,
+						     static_cast<uint32_t>(
+							     m.full_attn.qkv->dims[0]),
+						     static_cast<uint32_t>(total_qkv),
+						     lw.attn_qkv_full)) != 0 ||
+					    (rc = upload_matrix_weight(*m.full_attn.output,
+					                               lw.attn_output)) != 0)
+						return rc;
+					if (m.full_attn.qkv_bias &&
+					    (rc = upload_f32_tensor(
+						     m.full_attn.qkv_bias,
+						     static_cast<size_t>(
+							     m.full_attn.qkv_bias->nelements()),
+						     lw.attn_qkv_bias)) != 0)
+						return rc;
+					lw.has_fused_qkv = true;
+					any_fused_qkv_ = true;
+				} else {
+					return rc;
 				}
 			} else {
 				/* Causal decoder fused QKV (Phi-3 / Phi-4): keep fused weight & split activation rows. */

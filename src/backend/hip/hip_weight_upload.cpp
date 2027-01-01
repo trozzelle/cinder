@@ -6,8 +6,10 @@
 #include "backend/hip/quant/hip_quant_ops.h"
 #include "core/model_config.h"
 #include "quant/quant_format.h"
+#include "quant/quant_slice_plan.h"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -41,6 +43,39 @@ int HipBackend::materialize_weight_bundle(const TensorView &tv, WeightBundle &wb
 		return -EINVAL;
 	return 0;
 }
+int HipBackend::upload_validated_bundle(const WeightBundle &wb, uint32_t K, uint32_t R,
+                                        const size_t *plane_bytes, HipWeight &out)
+{
+	HipWeight tmp{};
+	tmp.format = wb.format;
+	tmp.type = wb.ggml_type;
+	tmp.n_planes = wb.n_planes;
+	tmp.bits = wb.bits;
+	tmp.group_size = wb.group_size;
+	tmp.format_flags = wb.format_flags;
+	tmp.format_meta[0] = wb.format_meta[0];
+	tmp.format_meta[1] = wb.format_meta[1];
+	tmp.K = K;
+	tmp.R = R;
+
+	for (uint32_t p = 0u; p < wb.n_planes; p++) {
+		tmp.plane_dtypes[p] = wb.planes[p].dtype;
+		tmp.plane_layouts[p] = wb.planes[p].layout;
+		tmp.row_bytes[p] = wb.planes[p].row_bytes;
+		tmp.plane_bytes[p] = plane_bytes[p];
+		tmp.tile_r[p] = wb.planes[p].tile_r;
+		tmp.tile_k[p] = wb.planes[p].tile_k;
+		tmp.tile_row_phase[p] = wb.planes[p].tile_row_phase;
+		const int rc = upload_raw_dev_rc(wb.planes[p].data, plane_bytes[p], tmp.bufs[p]);
+		if (rc != 0) {
+			release_weight(tmp);
+			return rc;
+		}
+	}
+
+	out = tmp;
+	return 0;
+}
 int HipBackend::upload_matrix_bundle(const WeightBundle &wb, uint32_t K, uint32_t R, HipWeight &out)
 {
 	if (!wb.materialized || wb.n_planes == 0u || wb.n_planes > kMaxWeightPlanes || K == 0u ||
@@ -64,31 +99,9 @@ int HipBackend::upload_matrix_bundle(const WeightBundle &wb, uint32_t K, uint32_
 	}
 
 	HipWeight tmp{};
-	tmp.format = wb.format;
-	tmp.type = wb.ggml_type;
-	tmp.n_planes = wb.n_planes;
-	tmp.bits = wb.bits;
-	tmp.group_size = wb.group_size;
-	tmp.format_flags = wb.format_flags;
-	tmp.format_meta[0] = wb.format_meta[0];
-	tmp.format_meta[1] = wb.format_meta[1];
-	tmp.K = K;
-	tmp.R = R;
-
-	for (uint32_t p = 0u; p < wb.n_planes; p++) {
-		tmp.plane_dtypes[p] = wb.planes[p].dtype;
-		tmp.plane_layouts[p] = wb.planes[p].layout;
-		tmp.row_bytes[p] = wb.planes[p].row_bytes;
-		tmp.plane_bytes[p] = plane_bytes[p];
-		tmp.tile_r[p] = wb.planes[p].tile_r;
-		tmp.tile_k[p] = wb.planes[p].tile_k;
-		tmp.tile_row_phase[p] = wb.planes[p].tile_row_phase;
-		rc = upload_raw_dev_rc(wb.planes[p].data, plane_bytes[p], tmp.bufs[p]);
-		if (rc != 0) {
-			release_weight(tmp);
-			return rc;
-		}
-	}
+	rc = upload_validated_bundle(wb, K, R, plane_bytes, tmp);
+	if (rc != 0)
+		return rc;
 
 	release_weight(out);
 	out = tmp;
@@ -109,12 +122,15 @@ int HipBackend::upload_matrix_weight(const TensorView &tv, HipWeight &out)
 	                            static_cast<uint32_t>(tv.dims[1]), out);
 }
 /*
- * Materializes a [K, R] matrix bundle once and slices contiguous row ranges of sizes
- * rows[0..n_slices-1] into separate HipWeight outputs.
+ * Materializes a [K, R] matrix bundle once and routes contiguous row slicing through
+ * plan_nway_row_split() + bind_weight_slice() before preparing or allocating device memory.
  */
-int HipBackend::upload_matrix_row_ranges(const TensorView &tv, const uint32_t *rows,
-                                         uint32_t n_slices, HipWeight *const *outs)
+int HipBackend::upload_matrix_row_ranges_impl(const TensorView &tv, const uint32_t *rows,
+                                              uint32_t n_slices, HipWeight *const *outs,
+                                              WeightBundle *out_wb, SlicePlanStatus *out_status)
 {
+	if (out_status)
+		*out_status = SlicePlanStatus::HardError;
 	if (n_slices == 0u || !rows || !outs || tv.ndims < 2u || tv.dims[0] == 0u ||
 	    tv.dims[0] > std::numeric_limits<uint32_t>::max() ||
 	    tv.dims[1] > std::numeric_limits<uint32_t>::max())
@@ -133,38 +149,43 @@ int HipBackend::upload_matrix_row_ranges(const TensorView &tv, const uint32_t *r
 	if (rc != 0)
 		return rc;
 	const uint32_t K = static_cast<uint32_t>(tv.dims[0]);
-	rc = quant_registry_.validate_bundle(wb, K, static_cast<uint32_t>(tv.dims[1]), false);
+	const uint32_t R = static_cast<uint32_t>(tv.dims[1]);
+	rc = quant_registry_.validate_bundle(wb, K, R, false);
 	if (rc != 0)
 		return rc;
 
-	struct SliceSpans {
-		size_t offs[kMaxWeightPlanes]{};
-		size_t bytes[kMaxWeightPlanes]{};
-		uint16_t phase[kMaxWeightPlanes]{};
-	};
-	std::vector<SliceSpans> spans(n_slices);
-	for (uint32_t p = 0u; p < wb.n_planes; p++) {
-		const WeightPlane &pl = wb.planes[p];
-		if (!pl.data)
-			return -EINVAL;
-		uint64_t row_off = 0u;
-		for (uint32_t s = 0u; s < n_slices; s++) {
-			rc = weight_plane_row_slice_span(pl, tv.dims[1], row_off, rows[s],
-			                                 spans[s].offs[p], spans[s].bytes[p],
-			                                 &spans[s].phase[p]);
-			if (rc != 0)
-				return rc;
-			row_off += rows[s];
+	std::vector<WeightSlicePlan> plans;
+	int plan_err = 0;
+	const SlicePlanStatus status =
+		plan_nway_row_split(wb, K, R, 0u, rows, n_slices, plans, &plan_err);
+	if (out_status)
+		*out_status = status;
+	if (status != SlicePlanStatus::Ready) {
+		if (out_wb && status == SlicePlanStatus::Unsliceable)
+			*out_wb = wb;
+		return (plan_err != 0) ? plan_err : -EINVAL;
+	}
+
+	std::vector<WeightBundle> bound_slices(n_slices);
+	std::vector<std::array<size_t, kMaxWeightPlanes>> slice_bytes(n_slices);
+	for (uint32_t s = 0u; s < n_slices; s++) {
+		rc = bind_weight_slice(wb, plans[s], bound_slices[s]);
+		if (rc != 0)
+			return rc;
+		rc = quant_registry_.validate_bundle(bound_slices[s], K, rows[s], false);
+		if (rc != 0)
+			return rc;
+		for (uint32_t p = 0u; p < bound_slices[s].n_planes; p++) {
+			const WeightPlane &pl = bound_slices[s].planes[p];
+			uint64_t total = 0u;
+			if (!pl.data || weight_plane_byte_span(pl, rows[s], false, total) != 0 ||
+			    total == 0u ||
+			    total > static_cast<uint64_t>(std::numeric_limits<size_t>::max()))
+				return -EINVAL;
+			slice_bytes[s][p] = static_cast<size_t>(total);
 		}
 	}
 
-	for (uint32_t s = 0u; s < n_slices; s++) {
-		const WeightBundle wb_s = make_sliced_weight_bundle(wb, spans[s].offs,
-		                                                    spans[s].bytes, spans[s].phase);
-		rc = quant_registry_.validate_bundle(wb_s, K, rows[s], false);
-		if (rc != 0)
-			return rc;
-	}
 	rc = quant_registry_.prepare_format(wb.format);
 	if (rc != 0)
 		return rc;
@@ -175,31 +196,11 @@ int HipBackend::upload_matrix_row_ranges(const TensorView &tv, const uint32_t *r
 			release_weight(w);
 	};
 	for (uint32_t s = 0u; s < n_slices; s++) {
-		HipWeight &w = tmps[s];
-		w.format = wb.format;
-		w.type = wb.ggml_type;
-		w.n_planes = wb.n_planes;
-		w.bits = wb.bits;
-		w.group_size = wb.group_size;
-		w.format_flags = wb.format_flags;
-		w.format_meta[0] = wb.format_meta[0];
-		w.format_meta[1] = wb.format_meta[1];
-		w.K = K;
-		w.R = rows[s];
-		for (uint32_t p = 0u; p < wb.n_planes; p++) {
-			w.plane_dtypes[p] = wb.planes[p].dtype;
-			w.plane_layouts[p] = wb.planes[p].layout;
-			w.row_bytes[p] = wb.planes[p].row_bytes;
-			w.plane_bytes[p] = spans[s].bytes[p];
-			w.tile_r[p] = wb.planes[p].tile_r;
-			w.tile_k[p] = wb.planes[p].tile_k;
-			w.tile_row_phase[p] = spans[s].phase[p];
-			rc = upload_raw_dev_rc(wb.planes[p].data + spans[s].offs[p],
-			                       spans[s].bytes[p], w.bufs[p]);
-			if (rc != 0) {
-				release_tmps();
-				return rc;
-			}
+		rc = upload_validated_bundle(bound_slices[s], K, rows[s], slice_bytes[s].data(),
+		                             tmps[s]);
+		if (rc != 0) {
+			release_tmps();
+			return rc;
 		}
 	}
 
@@ -208,6 +209,11 @@ int HipBackend::upload_matrix_row_ranges(const TensorView &tv, const uint32_t *r
 		*outs[s] = tmps[s];
 	}
 	return 0;
+}
+int HipBackend::upload_matrix_row_ranges(const TensorView &tv, const uint32_t *rows,
+                                         uint32_t n_slices, HipWeight *const *outs)
+{
+	return upload_matrix_row_ranges_impl(tv, rows, n_slices, outs, nullptr, nullptr);
 }
 int HipBackend::upload_matrix_split_rows(const TensorView &tv, uint32_t rows_a, uint32_t rows_b,
                                          HipWeight &out_a, HipWeight &out_b)
@@ -221,14 +227,21 @@ int HipBackend::upload_matrix_split_or_fused(const TensorView &tv, uint32_t rows
                                              HipWeight &out_fused, bool &has_fused)
 {
 	has_fused = false;
-	int rc = upload_matrix_split_rows(tv, rows_a, rows_b, out_a, out_b);
-	if (rc == 0 || rc != -ENOTSUP)
+	const uint32_t rows[2] = {rows_a, rows_b};
+	HipWeight *const outs[2] = {&out_a, &out_b};
+	WeightBundle wb{};
+	SlicePlanStatus status = SlicePlanStatus::HardError;
+	int rc = upload_matrix_row_ranges_impl(tv, rows, 2u, outs, &wb, &status);
+	if (rc == 0)
+		return 0;
+	if (status != SlicePlanStatus::Unsliceable)
 		return rc;
 	const uint64_t total_rows = static_cast<uint64_t>(rows_a) + static_cast<uint64_t>(rows_b);
 	if (tv.ndims < 2u || tv.dims[1] != total_rows ||
 	    total_rows > std::numeric_limits<uint32_t>::max())
 		return -EINVAL;
-	rc = upload_matrix_weight(tv, out_fused);
+	rc = upload_matrix_bundle(wb, static_cast<uint32_t>(tv.dims[0]),
+	                          static_cast<uint32_t>(total_rows), out_fused);
 	if (rc != 0)
 		return rc;
 	has_fused = true;
@@ -522,6 +535,7 @@ void HipBackend::clear_weights()
 	moe_cpu_act_scratch_.clear();
 	moe_bias_f32_.clear();
 	moe_bias_scratch_.clear();
+	moe_bias_plane_scratch_.clear();
 	moe_slice_scratch_.clear();
 	moe_cold_plane_scratch_.clear();
 	layer_start_ = 0u;
@@ -563,6 +577,8 @@ void HipBackend::clear_weights()
 	gemma4_ple_tok_embd_ = TensorView{};
 	gemma4_ple_host_embed_ = TensorView{};
 	gemma4_ple_model_proj_layers_.clear();
+	gemma4_ple_model_proj_fused_ = TensorView{};
+	gemma4_ple_model_proj_is_fused_ = false;
 	gemma4_ple_proj_norm_w_.clear();
 	gemma4_ple_view_cache_.clear();
 	gemma4_ple_owned_blobs_.clear();

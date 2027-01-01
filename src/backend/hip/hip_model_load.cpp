@@ -9,6 +9,7 @@
 #include "formats/model_store.h"
 #include "formats/model_weight_manifest.h"
 #include "quant/quant_format.h"
+#include "quant/quant_slice_plan.h"
 
 #include <cerrno>
 #include <cstddef>
@@ -204,6 +205,28 @@ int HipBackend::load_model(const ModelStore &gguf, const ModelConfig &cfg, uint3
 	ple_table_shard_scratch_.clear();
 	ple_table_scale_ = 1.0f;
 
+	/* Gate embedding admission upfront before prepare_format() or any device uploads. */
+	if (manifest.has_embed && manifest.token_embd) {
+		const TensorView &emb_tv = *manifest.token_embd;
+		if (emb_tv.ndims < 2u || emb_tv.dims[0] == 0u || emb_tv.dims[1] == 0u ||
+		    emb_tv.dims[0] > std::numeric_limits<uint32_t>::max() ||
+		    emb_tv.dims[1] > std::numeric_limits<uint32_t>::max()) {
+			rc = -EINVAL;
+			goto fail;
+		}
+		WeightBundle emb_wb = weight_bundle_from_tensor_view(emb_tv);
+		emb_wb.materialized = false;
+		const uint32_t emb_k = static_cast<uint32_t>(emb_tv.dims[0]);
+		const uint32_t emb_r = static_cast<uint32_t>(emb_tv.dims[1]);
+		rc = quant_registry_.validate_bundle(emb_wb, emb_k, emb_r, false);
+		if (rc != 0)
+			goto fail;
+		if (!quant_registry_.supports_embed_bundle(emb_wb, emb_k, emb_r)) {
+			rc = -ENOTSUP;
+			goto fail;
+		}
+	}
+
 	if (manifest.has_ple_table) {
 		rc = load_ple_sharded_table_from_store(gguf, manifest, cfg_.ple_head_dim,
 		                                       ple_table_, ple_table_shard_scratch_);
@@ -226,20 +249,69 @@ int HipBackend::load_model(const ModelStore &gguf, const ModelConfig &cfg, uint3
 			goto fail;
 		gemma4_ple_tok_embd_ = *pt;
 		gemma4_ple_host_embed_ = *he;
+		gemma4_ple_model_proj_fused_ = TensorView{};
+		gemma4_ple_model_proj_is_fused_ = false;
 		const uint32_t n_local = layer_end_ - layer_start_;
-		gemma4_ple_model_proj_layers_.resize(n_local);
-		for (uint32_t i = 0u; i < n_local; i++) {
-			const uint32_t gl = layer_start_ + i;
-			if (mp->ndims == 2u) {
-				gemma4_ple_model_proj_layers_[i] = slice_matrix_rows(
-					*mp, static_cast<uint64_t>(gl) * cfg_.gemma4_ple_dim,
-					cfg_.gemma4_ple_dim);
-			} else {
-				TensorView sliced{};
-				if (slice_weight_expert_2d(*mp, gl, 0u, mp->dims[1], sliced) == 0)
-					gemma4_ple_model_proj_layers_[i] = sliced;
+		if (n_local > 0u) {
+			const uint32_t ple_d = cfg_.gemma4_ple_dim;
+			if (ple_d == 0u || mp->dims[0] != cfg_.d_model) {
+				rc = -EINVAL;
+				goto fail;
 			}
-			if (gemma4_ple_model_proj_layers_[i].ndims == 0u) {
+			if (mp->ndims == 2u) {
+				const uint64_t base_row_off =
+					static_cast<uint64_t>(layer_start_) * ple_d;
+				if (static_cast<uint64_t>(layer_end_) * ple_d > mp->dims[1]) {
+					rc = -EINVAL;
+					goto fail;
+				}
+				const WeightBundle mp_wb = weight_bundle_from_tensor_view(*mp);
+				std::vector<uint32_t> part_rows(n_local, ple_d);
+				std::vector<WeightSlicePlan> plans;
+				int plan_err = 0;
+				const SlicePlanStatus status = plan_nway_row_split(
+					mp_wb, mp->dims[0], mp->dims[1], base_row_off,
+					part_rows.data(), n_local, plans, &plan_err);
+				if (status == SlicePlanStatus::Ready) {
+					gemma4_ple_model_proj_layers_.resize(n_local);
+					for (uint32_t i = 0u; i < n_local; i++) {
+						rc = slice_weight_rows(
+							*mp,
+							base_row_off +
+								static_cast<uint64_t>(i) * ple_d,
+							ple_d, gemma4_ple_model_proj_layers_[i]);
+						if (rc != 0)
+							goto fail;
+					}
+				} else if (status == SlicePlanStatus::Unsliceable) {
+					rc = validate_materialized_weight_bundle(mp_wb, mp->dims[0],
+					                                         mp->dims[1]);
+					if (rc != 0)
+						goto fail;
+					gemma4_ple_model_proj_layers_.clear();
+					gemma4_ple_model_proj_fused_ = *mp;
+					gemma4_ple_model_proj_is_fused_ = true;
+				} else {
+					rc = (plan_err != 0) ? plan_err : -EINVAL;
+					goto fail;
+				}
+			} else if (mp->ndims == 3u && mp->dims[1] == ple_d &&
+			           layer_end_ <= mp->dims[2]) {
+				gemma4_ple_model_proj_layers_.resize(n_local);
+				for (uint32_t i = 0u; i < n_local; i++) {
+					TensorView sliced{};
+					rc = slice_weight_expert_2d(*mp, layer_start_ + i, 0u,
+					                            ple_d, sliced);
+					if (rc != 0)
+						goto fail;
+					rc = validate_materialized_weight_bundle(
+						weight_bundle_from_tensor_view(sliced),
+						cfg_.d_model, ple_d);
+					if (rc != 0)
+						goto fail;
+					gemma4_ple_model_proj_layers_[i] = std::move(sliced);
+				}
+			} else {
 				rc = -EINVAL;
 				goto fail;
 			}
@@ -268,6 +340,10 @@ int HipBackend::load_model(const ModelStore &gguf, const ModelConfig &cfg, uint3
 		rc = upload_matrix_weight(*manifest.token_embd, token_embd_);
 		if (rc != 0)
 			goto fail;
+		if (!quant_registry_.supports_embed(token_embd_)) {
+			rc = -ENOTSUP;
+			goto fail;
+		}
 	}
 
 	enc_embed_extras_ = false;

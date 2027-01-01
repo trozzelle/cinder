@@ -35,6 +35,8 @@ void run_quant_suite(const HipMockContext &ctx)
 	                             ctx.reset_state);
 	test_hip_fitq_moe_chunk_cap(ctx.mock_lib_path, ctx.elf_hsaco_path, ctx.get_state,
 	                            ctx.reset_state);
+	test_hip_slice_plan_regressions(ctx.mock_lib_path, ctx.elf_hsaco_path, ctx.get_state,
+	                                ctx.reset_state);
 }
 
 void run_graphs_suite(const HipMockContext &ctx)
