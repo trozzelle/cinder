@@ -561,9 +561,64 @@ float ggml_dot_row(const WeightBundle &b, uint64_t row_idx, const float *x, uint
 	return raw * ggml_read_global_scale(b);
 }
 
+void ggml_plan_rows(const WeightBundle &src, uint64_t K, uint64_t R, uint64_t row_off,
+                    uint64_t n_rows, WeightSlicePlan &out)
+{
+	out = WeightSlicePlan{};
+	out.status = SlicePlanStatus::HardError;
+	out.err_code = -EINVAL;
+
+	if (src.format != WeightFormat::GgmlBlock || !ggml_type_supported(src.ggml_type) ||
+	    K == 0u || R == 0u || n_rows == 0u || row_off > R || n_rows > R - row_off)
+		return;
+	const size_t expected_rb = ggml_row_nbytes(src.ggml_type, K);
+	uint64_t total_bytes = 0u;
+	if (expected_rb == 0u ||
+	    !checked_mul_u64(R, static_cast<uint64_t>(expected_rb), total_bytes))
+		return;
+
+	WeightBundle meta_parent = src;
+	meta_parent.materialized = false;
+	for (uint32_t p = 0u; p < meta_parent.n_planes && p < kMaxWeightPlanes; p++)
+		meta_parent.planes[p].data = nullptr;
+	if (meta_parent.n_planes == 0u || meta_parent.n_planes > kMaxWeightPlanes ||
+	    meta_parent.planes[0].layout != PlaneLayout::RowMajor ||
+	    meta_parent.planes[0].row_bytes != expected_rb ||
+	    total_bytes > meta_parent.planes[0].nbytes ||
+	    ggml_validate_scale_plane(meta_parent, 1u, /*is_expert=*/false) != 0)
+		return;
+
+	WeightBundle dst = meta_parent;
+	for (uint32_t p = 0u; p < meta_parent.n_planes; p++) {
+		size_t byte_off = 0u, byte_len = 0u;
+		uint16_t row_phase = 0u;
+		const int s_rc = weight_plane_row_slice_span(
+			meta_parent.planes[p], R, row_off, n_rows, byte_off, byte_len, &row_phase);
+		if (s_rc == -ENOTSUP) {
+			out.status = SlicePlanStatus::Unsliceable;
+			out.err_code = -ENOTSUP;
+			return;
+		}
+		if (s_rc != 0)
+			return;
+		out.spans[p] = {static_cast<uint8_t>(p), byte_off, byte_len, row_phase};
+		dst.planes[p].data = nullptr;
+		dst.planes[p].nbytes = byte_len;
+		dst.planes[p].expert_stride = 0u;
+		dst.planes[p].tile_row_phase = row_phase;
+	}
+	out.status = SlicePlanStatus::Ready;
+	out.err_code = 0;
+	out.K = K;
+	out.R = n_rows;
+	out.out_meta = dst;
+}
+
 const QuantCpuOps kGgmlCpuOps = {
-	WeightFormat::GgmlBlock, "ggml_block",       &ggml_validate_matrix, &ggml_validate_expert,
-	&ggml_slice_rows,        &ggml_slice_expert, &ggml_dequant_row,     &ggml_dot_row,
+	WeightFormat::GgmlBlock, "ggml_block",     &ggml_validate_matrix,
+	&ggml_validate_expert,   &ggml_slice_rows, &ggml_slice_expert,
+	&ggml_dequant_row,       &ggml_dot_row,    nullptr,
+	&ggml_plan_rows,
 };
 
 } /* namespace */

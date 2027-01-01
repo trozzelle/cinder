@@ -72,7 +72,7 @@ add_library(cinder_quant STATIC
   src/quant/ggml_dequant_iq_tables_x.cpp src/quant/ggml_dequant_superblocks.cpp
   src/quant/quant_awq_gptq.cpp src/quant/quant_encode.cpp
   src/quant/quant_exl3.cpp src/quant/quant_fitq.cpp src/quant/quant_fitq_slice.cpp
-  src/quant/quant_format.cpp
+  src/quant/quant_format.cpp src/quant/quant_slice_plan.cpp
   src/quant/quant_fp4.cpp src/quant/quant_fp8.cpp src/quant/quant_ggml.cpp
   src/quant/quant_mlx.cpp src/quant/quant_ple.cpp
 )

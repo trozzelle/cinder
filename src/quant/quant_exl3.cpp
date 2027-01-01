@@ -483,6 +483,46 @@ float exl3_dot_row_op(const WeightBundle &b, uint64_t row_idx, const float *x, u
 	return static_cast<float>(sv * sum);
 }
 
+void exl3_plan_rows_op(const WeightBundle &src, uint64_t K, uint64_t R, uint64_t row_off,
+                       uint64_t n_rows, WeightSlicePlan &out)
+{
+	out = WeightSlicePlan{};
+	out.status = SlicePlanStatus::HardError;
+	out.err_code = -EINVAL;
+
+	if (src.format != WeightFormat::Exl3 || src.ggml_type != GgmlType::Unknown || K == 0u ||
+	    R == 0u || K > kU32Max || R > kU32Max || n_rows == 0u || row_off > R ||
+	    n_rows > R - row_off)
+		return;
+
+	WeightBundle meta_parent = src;
+	meta_parent.materialized = false;
+	for (uint32_t p = 0u; p < meta_parent.n_planes && p < kMaxWeightPlanes; p++)
+		meta_parent.planes[p].data = nullptr;
+	if (exl3_validate_bundle(meta_parent, static_cast<uint32_t>(K), static_cast<uint32_t>(R),
+	                         false) != 0)
+		return;
+
+	if (row_off != 0u || n_rows != R) {
+		out.status = SlicePlanStatus::Unsliceable;
+		out.err_code = -ENOTSUP;
+		return;
+	}
+
+	WeightBundle dst = meta_parent;
+	for (uint32_t p = 0u; p < dst.n_planes; p++) {
+		out.spans[p] = {static_cast<uint8_t>(p), 0u, dst.planes[p].nbytes,
+		                dst.planes[p].tile_row_phase};
+		dst.planes[p].data = nullptr;
+		dst.planes[p].expert_stride = 0u;
+	}
+	out.status = SlicePlanStatus::Ready;
+	out.err_code = 0;
+	out.K = K;
+	out.R = n_rows;
+	out.out_meta = dst;
+}
+
 const QuantCpuOps kExl3CpuOps = {
 	WeightFormat::Exl3,
 	"exl3",
@@ -492,6 +532,8 @@ const QuantCpuOps kExl3CpuOps = {
 	&exl3_slice_expert_op,
 	&exl3_dequant_row_op,
 	&exl3_dot_row_op,
+	nullptr,
+	&exl3_plan_rows_op,
 };
 
 } /* namespace */

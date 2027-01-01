@@ -949,6 +949,7 @@ const QuantCpuOps kFitqCpuOps = {
 	WeightFormat::Fitq,    "fitq",           &fitq_validate_matrix,
 	&fitq_validate_expert, &fitq_slice_rows, &fitq_slice_expert,
 	&fitq_dequant_row,     &fitq_dot_row,    &fitq_unwrap_expert_compute_bundle,
+	&fitq_plan_rows,
 };
 
 } /* namespace */
