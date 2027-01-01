@@ -6,8 +6,8 @@
 # Verifies:
 #   1. Zero thread_local CORS/reply globals in src/server/**/*.{h,cpp} / scope_server.cpp.
 #   2. Single HttpTransport owner for HTTP/auth/CORS/chunked primitives.
-#   3. Transitive zero-GPU isolation of engine_options.{h,cpp} and
-#      http_transport.{h,cpp}, plus zero duplicate option-schema helpers/casts.
+#   3. Transitive zero-GPU isolation of engine_options.h / src/core/engine_options/
+#      and http_transport.{h,cpp}, plus zero duplicate option-schema helpers/casts.
 #   4. Zero mirrored router drafter sizing helpers in cinder_device_pool.cpp / src/cli/device_pool/.
 #
 # Pass --self-test to also run built-in positive/negative self-checks.
@@ -556,11 +556,15 @@ def check_option_schema_dups(
         src = p.read_text(encoding="utf-8")
         code = strip_c_comments(src)
 
-        if rel not in allowlist:
+        if (
+            rel not in allowlist
+            and rel != "src/core/engine_options.h"
+            and not rel.startswith("src/core/engine_options/")
+        ):
             for name, ln, _ in extract_fn_defs_with_bodies(src):
                 if name in OPTION_SCHEMA_DUP_FNS:
                     errs.append(
-                        f"{rel}:{ln}: duplicate option helper '{name}' outside src/core/engine_options.{{h,cpp}}"
+                        f"{rel}:{ln}: duplicate option helper '{name}' outside src/core/engine_options/"
                     )
         for ln, txt in find_line_matches(code, fit_enum_pat):
             errs.append(
@@ -783,16 +787,17 @@ def _split_cpp_init_fields(row: str) -> list[str]:
 def _bound_engine_flags_from_repo(
     root: pathlib.Path, *, min_cli_exposed: int = 1
 ) -> frozenset[str]:
-    opt_cpp = root / "src/core/engine_options.cpp"
+    opt_cpp = root / "src/core/engine_options/option_specs.cpp"
     if not opt_cpp.is_file():
-        raise ValueError("missing src/core/engine_options.cpp")
+        raise ValueError("missing src/core/engine_options/option_specs.cpp")
+    opt_rel = opt_cpp.relative_to(root).as_posix()
     code = strip_c_comments(opt_cpp.read_text(encoding="utf-8"))
     decl_m = re.search(r"\bkEngineOptionSpecs\s*\[\s*\]\s*=", code)
     if not decl_m:
-        raise ValueError("src/core/engine_options.cpp: missing kEngineOptionSpecs[] initializer")
+        raise ValueError(f"{opt_rel}: missing kEngineOptionSpecs[] initializer")
     brace_start = _skip_ws(code, decl_m.end())
     if brace_start >= len(code) or code[brace_start] != "{":
-        raise ValueError("src/core/engine_options.cpp: expected '{' after kEngineOptionSpecs[] =")
+        raise ValueError(f"{opt_rel}: expected '{{' after kEngineOptionSpecs[] =")
 
     depth = 0
     in_str: str | None = None
@@ -848,41 +853,41 @@ def _bound_engine_flags_from_repo(
         i += 1
 
     if end_pos == -1 or depth != 0 or in_str is not None:
-        raise ValueError("src/core/engine_options.cpp: unbalanced braces/strings in kEngineOptionSpecs[]")
+        raise ValueError(f"{opt_rel}: unbalanced braces/strings in kEngineOptionSpecs[]")
     semi = _skip_ws(code, end_pos)
     if semi >= n or code[semi] != ";":
-        raise ValueError("src/core/engine_options.cpp: expected ';' after kEngineOptionSpecs[]")
+        raise ValueError(f"{opt_rel}: expected ';' after kEngineOptionSpecs[]")
     if not rows:
-        raise ValueError("src/core/engine_options.cpp: kEngineOptionSpecs[] parsed zero rows")
+        raise ValueError(f"{opt_rel}: kEngineOptionSpecs[] parsed zero rows")
 
     flags: set[str] = set()
     for idx, row in enumerate(rows):
         fields = _split_cpp_init_fields(row)
         if len(fields) < 8:
             raise ValueError(
-                f"src/core/engine_options.cpp: kEngineOptionSpecs[{idx}] has {len(fields)} fields (expected >= 8)"
+                f"{opt_rel}: kEngineOptionSpecs[{idx}] has {len(fields)} fields (expected >= 8)"
             )
         flag_m = re.fullmatch(r'"(--[a-z0-9-]+)"', fields[0])
         if not flag_m:
             raise ValueError(
-                f"src/core/engine_options.cpp: kEngineOptionSpecs[{idx}] invalid flag token {fields[0]!r}"
+                f"{opt_rel}: kEngineOptionSpecs[{idx}] invalid flag token {fields[0]!r}"
             )
         cli_exposed = fields[5]
         if cli_exposed not in ("true", "false"):
             raise ValueError(
-                f"src/core/engine_options.cpp: kEngineOptionSpecs[{idx}] ({flag_m.group(1)}) invalid cli_exposed {cli_exposed!r}"
+                f"{opt_rel}: kEngineOptionSpecs[{idx}] ({flag_m.group(1)}) invalid cli_exposed {cli_exposed!r}"
             )
         help_group = fields[7]
         if cli_exposed == "true":
             if help_group == "OptionHelpGroup::ServerOnly":
                 raise ValueError(
-                    f"src/core/engine_options.cpp: kEngineOptionSpecs[{idx}] ({flag_m.group(1)}) cannot be both cli_exposed and ServerOnly"
+                    f"{opt_rel}: kEngineOptionSpecs[{idx}] ({flag_m.group(1)}) cannot be both cli_exposed and ServerOnly"
                 )
             flags.add(flag_m.group(1))
 
     if len(flags) < min_cli_exposed:
         raise ValueError(
-            f"src/core/engine_options.cpp: extracted {len(flags)} cli_exposed flags, expected >= {min_cli_exposed}"
+            f"{opt_rel}: extracted {len(flags)} cli_exposed flags, expected >= {min_cli_exposed}"
         )
     return frozenset(flags)
 
@@ -917,7 +922,7 @@ def check_centralized_bound_engine_options(
             if flag in bound_flags:
                 ln = cli_code[: m.start()].count("\n") + 1
                 errs.append(
-                    f"src/fit/cli_options.h:{ln}: ad-hoc bound option branch '{flag}' must live in src/core/engine_options.cpp"
+                    f"src/fit/cli_options.h:{ln}: ad-hoc bound option branch '{flag}' must live in src/core/engine_options/"
                 )
 
     for rel in ("apps/cinder-infer/main.cpp", "apps/cinder-serve/serve_main.cpp"):
@@ -991,7 +996,10 @@ def check_centralized_bound_engine_options(
     device_pool_flag_files: list[str] = []
     for p in sorted(set(files)):
         rel = p.relative_to(root).as_posix()
-        if rel in ("src/core/engine_options.h", "src/core/engine_options.cpp", "src/fit/cli_options.h"):
+        if (
+            rel in ("src/core/engine_options.h", "src/fit/cli_options.h")
+            or rel.startswith("src/core/engine_options/")
+        ):
             continue
         code = strip_c_comments(p.read_text(encoding="utf-8"))
         matched_flags: set[str] = set()
@@ -1022,26 +1030,37 @@ def check_centralized_bound_engine_options(
     return errs
 
 
+def _zero_gpu_entries(root: pathlib.Path) -> tuple[str, ...]:
+    entries: list[str] = ["src/core/engine_options.h"]
+    eng_opt_dir = root / "src/core/engine_options"
+    if eng_opt_dir.is_dir():
+        for p in sorted(eng_opt_dir.rglob("*")):
+            if p.is_file() and p.suffix in (".h", ".hpp", ".c", ".cc", ".cpp", ".m", ".mm"):
+                entries.append(p.relative_to(root).as_posix())
+    entries.extend(
+        (
+            "src/fit/cli_options.h",
+            "src/base/http_transport.h",
+            "src/base/http_transport.cpp",
+        )
+    )
+    return tuple(entries)
+
+
 def run_repo_checks(root: pathlib.Path) -> list[str]:
     errors: list[str] = []
-    for req in ("src/base/http_transport.h", "src/base/http_transport.cpp", "src/core/engine_options.h"):
+    for req in (
+        "src/base/http_transport.h",
+        "src/base/http_transport.cpp",
+        "src/core/engine_options.h",
+        "src/core/engine_options/option_specs.cpp",
+    ):
         if not (root / req).is_file():
             errors.append(f"missing expected file: {req}")
 
     errors.extend(check_no_thread_local_reply(root))
     errors.extend(check_no_duplicate_http_transport(root))
-    errors.extend(
-        check_transitive_zero_gpu_headers(
-            root,
-            (
-                "src/core/engine_options.h",
-                "src/core/engine_options.cpp",
-                "src/fit/cli_options.h",
-                "src/base/http_transport.h",
-                "src/base/http_transport.cpp",
-            ),
-        )
-    )
+    errors.extend(check_transitive_zero_gpu_headers(root, _zero_gpu_entries(root)))
     errors.extend(check_option_schema_dups(root))
     errors.extend(check_no_mirrored_router_drafter_sizing(root))
     errors.extend(check_no_duplicate_auto_isq_ladder(root))
@@ -1059,7 +1078,7 @@ def _write_tree(root: pathlib.Path, files: dict[str, str]) -> None:
 
 def run_self_tests() -> None:
     real_rows_sample = (
-        '#include "engine_options.h"\n'
+        '#include "core/engine_options.h"\n'
         "namespace cinder {\n"
         "constexpr EngineOptionSpec kEngineOptionSpecs[] = {\n"
         '    {"--host", OptionValueKind::String, true, "", false, false, "", OptionHelpGroup::ServerOnly, "<addr>", "Listen address (server)"},\n'
@@ -1084,7 +1103,7 @@ def run_self_tests() -> None:
         "src/base/http_transport.cpp": '#include "base/http_transport.h"\n',
         "src/core/kv_types.h": "#pragma once\n#include <cstdint>\n",
         "src/core/engine_options.h": '#pragma once\n#include "core/kv_types.h"\n',
-        "src/core/engine_options.cpp": real_rows_sample,
+        "src/core/engine_options/option_specs.cpp": real_rows_sample,
         "src/fit/model_fit.h": "#pragma once\nusing FitExecMode = ExecMode;\n",
         "src/server/server.cpp": '#include "base/http_transport.h"\nvoid ok() {}\n',
         "src/scope/scope_server.cpp": (
@@ -1127,17 +1146,7 @@ def run_self_tests() -> None:
             errs: list[str] = []
             errs.extend(check_no_thread_local_reply(root, allowlist=frozenset()))
             errs.extend(check_no_duplicate_http_transport(root, allowlist=frozenset()))
-            errs.extend(
-                check_transitive_zero_gpu_headers(
-                    root,
-                    (
-                        "src/core/engine_options.h",
-                        "src/fit/cli_options.h",
-                        "src/base/http_transport.h",
-                        "src/base/http_transport.cpp",
-                    ),
-                )
-            )
+            errs.extend(check_transitive_zero_gpu_headers(root, _zero_gpu_entries(root)))
             errs.extend(check_option_schema_dups(root, allowlist=frozenset()))
             errs.extend(check_no_mirrored_router_drafter_sizing(root, allowlist=frozenset()))
             errs.extend(check_no_duplicate_auto_isq_ladder(root))
@@ -1279,9 +1288,9 @@ def run_self_tests() -> None:
     assert len(errs) == 1 and "IsqScheme::Q8_0" in errs[0], errs
 
     # 6. Centralized bound engine option schema checks + fail-closed extraction + anti-bypass.
-    errs = check_all(with_file("src/core/engine_options.cpp", "namespace cinder { int x = 0; }\n"))
+    errs = check_all(with_file("src/core/engine_options/option_specs.cpp", "namespace cinder { int x = 0; }\n"))
     assert len(errs) == 1 and "kEngineOptionSpecs extraction failed" in errs[0], errs
-    errs = check_all(with_file("src/core/engine_options.cpp", "constexpr EngineOptionSpec kEngineOptionSpecs[] = { { \"--model\", \n"))
+    errs = check_all(with_file("src/core/engine_options/option_specs.cpp", "constexpr EngineOptionSpec kEngineOptionSpecs[] = { { \"--model\", \n"))
     assert len(errs) == 1 and "kEngineOptionSpecs extraction failed" in errs[0], errs
     errs = check_all(base, min_cli_exposed=99)
     assert len(errs) == 1 and "expected >= 99" in errs[0], errs
@@ -1315,13 +1324,13 @@ def run_self_tests() -> None:
     )
     assert len(errs) == 4 and all("ad-hoc bound option branch" in e for e in errs), errs
     # Also verify a long reversed bound flag matches quickly when present in kEngineOptionSpecs[].
-    long_flag_opts = base["src/core/engine_options.cpp"].replace(
+    long_flag_opts = base["src/core/engine_options/option_specs.cpp"].replace(
         '"--split-layer"', '"--prefix-cache-disk-writes-gb"'
     )
     errs = check_all(
         {
             **base,
-            "src/core/engine_options.cpp": long_flag_opts,
+            "src/core/engine_options/option_specs.cpp": long_flag_opts,
             "src/fit/cli_options.h": base["src/fit/cli_options.h"]
             + 'bool chk_long(const char *c) { return strcmp("--prefix-cache-disk-writes-gb", c) == 0; }\n',
         }
@@ -1449,6 +1458,93 @@ def run_self_tests() -> None:
         )
     )
     assert len(errs) == 1 and "src/cli/device_pool/device_pool_extra_dup.cpp" in errs[0] and "parse_extra_args_via_schema()" in errs[0], errs
+
+    # Split src/core/engine_options/ positive + negative checks.
+    split_opt_base = dict(split_base)
+    split_opt_base["src/core/engine_options/internal/engine_options_internal.h"] = (
+        '#pragma once\n#include "core/engine_options.h"\n'
+    )
+    split_opt_base["src/core/engine_options/option_binders_placement_kv.cpp"] = (
+        '#include "core/engine_options/internal/engine_options_internal.h"\n'
+        'bool chk_many(const std::string &a) {\n'
+        '  return a == "--model" || a == "--mode" || a == "--auto-policy" ||\n'
+        '         a == "--context-len" || a == "--kv-type" || a == "--kv-type-k" ||\n'
+        '         a == "--kv-type-v";\n'
+        '}\n'
+    )
+    split_opt_base["src/core/engine_options/option_binders_runtime_media.cpp"] = (
+        '#include "core/engine_options/internal/engine_options_internal.h"\n'
+        "bool parse_isq_option() { return true; }\n"
+    )
+    split_opt_base["src/core/engine_options/option_registry_cli.cpp"] = (
+        '#include "core/engine_options/internal/engine_options_internal.h"\n'
+        "void reg_ok() {}\n"
+    )
+    split_opt_base["src/core/engine_options/option_specs.cpp"] = (
+        real_rows_sample.replace(
+            "{}, {}", "OptionIntBounds{}, OptionFloatBounds{}"
+        )
+        .replace(", kU32Pos, {},", ", kU32Pos, OptionFloatBounds{},")
+        .replace(", kU32Any, {},", ", kU32Any, OptionFloatBounds{},")
+        .replace(", {}, kUnitClosed,", ", OptionIntBounds{}, kUnitClosed,")
+    )
+    assert check_all(split_opt_base) == []
+
+    with tempfile.TemporaryDirectory() as td:
+        opt_root = pathlib.Path(td)
+        _write_tree(opt_root, split_opt_base)
+        extracted_split = _bound_engine_flags_from_repo(opt_root, min_cli_exposed=12)
+        assert "--model" in extracted_split and len(extracted_split) == 12, extracted_split
+
+    def with_split_opt(rel: str, text: str) -> dict[str, str]:
+        out = dict(split_opt_base)
+        out[rel] = text
+        return out
+
+    errs = check_all(with_split_opt("src/core/engine_options/option_specs.cpp", "namespace cinder {}\n"))
+    assert len(errs) == 1 and "kEngineOptionSpecs extraction failed" in errs[0], errs
+    errs = check_all(
+        with_split_opt(
+            "src/core/engine_options/option_binders_placement_kv.cpp",
+            '#include <macrdna/metal.h>\n',
+        )
+    )
+    assert len(errs) == 1 and "macrdna/metal.h" in errs[0], errs
+    errs = check_all(
+        with_split_opt(
+            "src/core/engine_options/internal/engine_options_internal.h",
+            '#pragma once\n#include "scheduler.h"\n',
+        )
+    )
+    assert any("scheduler.h" in e for e in errs), errs
+    errs = check_all(
+        with_split_opt(
+            "src/core/engine_options/option_binders_runtime_media.cpp",
+            '#include "core/engine_options/internal/engine_options_internal.h"\n'
+            "bool is_valid_kv_type(std::string_view) { return true; }\n",
+        )
+    )
+    assert errs == []
+    errs = check_all(with_split_opt("src/cli/cinder_bench.cpp", "bool is_valid_kv_type(std::string_view) { return true; }\n"))
+    assert len(errs) == 1 and "is_valid_kv_type" in errs[0], errs
+    errs = check_all(
+        with_split_opt(
+            "src/core/engine_options/bad_metal.mm",
+            "#import <Metal/Metal.h>\n",
+        )
+    )
+    assert any("bad_metal.mm" in e and "Metal" in e for e in errs), errs
+    errs = check_all(
+        with_split_opt(
+            "src/core/engine_options.cpp",
+            'bool stray(const std::string &a) {\n'
+            '  return a == "--model" || a == "--mode" || a == "--auto-policy" ||\n'
+            '         a == "--context-len" || a == "--kv-type" || a == "--kv-type-k" ||\n'
+            '         a == "--kv-type-v";\n'
+            '}\n',
+        )
+    )
+    assert len(errs) == 1 and "src/core/engine_options.cpp" in errs[0] and "exceeds limit (6)" in errs[0], errs
 
 
 if SELF_TEST:
