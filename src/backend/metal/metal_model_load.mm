@@ -180,6 +180,10 @@ int MetalBackend::load_model(const ModelStore &gguf, const ModelConfig &cfg, uin
 			rc = upload_matrix_weight(*manifest.token_embd, token_embd_);
 			if (rc != 0)
 				goto fail;
+			if (!quant_reg_.supports_embed(token_embd_)) {
+				rc = -ENOTSUP;
+				goto fail;
+			}
 
 			if (manifest.position_embd) {
 				rc = upload_f32_tensor(
@@ -515,6 +519,8 @@ void MetalBackend::clear_weights()
 	moe_slice_scratch_.clear();
 	moe_cpu_act_scratch_.clear();
 	moe_bias_scratch_.clear();
+	moe_bias_plane_scratch_.clear();
+	moe_bias_f32_scratch_.clear();
 	free_buf(moe_wave_tmp_buf_);
 	moe_wave_tmp_cap_ = 0u;
 	layer_start_ = 0u;
@@ -573,6 +579,10 @@ void MetalBackend::clear_weights()
 	for (auto &w : gemma4_ple_model_proj_layers_)
 		free_weight(w);
 	gemma4_ple_model_proj_layers_.clear();
+	free_weight(gemma4_ple_model_proj_fused_);
+	gemma4_ple_model_proj_is_fused_ = false;
+	free_buf(gemma4_ple_fused_out_buf_);
+	gemma4_ple_fused_out_cap_bytes_ = 0u;
 	release_buf(gemma4_ple_proj_norm_w_);
 	gemma4_ple_tok_view_ = TensorView{};
 	gemma4_ple_tok_bundle_ = WeightBundle{};

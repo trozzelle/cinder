@@ -290,6 +290,8 @@ int SidecarMetalHost::Impl::build_eagle3(const Eagle3ModelStore &store,
 	    !(same_width && sidecar_metal_internal::valid_borrowed_embed(target_emb, H, V)))
 		return fail(-EINVAL, "EAGLE-3 checkpoint has no embed_tokens and no target "
 		                     "embedding of its width/vocab");
+	if (!own_embed && !qreg.supports_embed(*target_emb))
+		return fail(-ENOTSUP, "EAGLE-3 target embedding format is not supported on Metal");
 	if (!own_head) {
 		if (DV != V)
 			return fail(-EINVAL, "EAGLE-3 compressed draft_vocab_size requires "
@@ -416,6 +418,9 @@ int SidecarMetalHost::Impl::build_eagle3(const Eagle3ModelStore &store,
 		rc = upload_f16_matrix(w.embed_tokens_w, H, V, m.embed);
 		if (rc != 0)
 			return fail(rc, "EAGLE-3: uploading embed_tokens failed");
+		if (!qreg.supports_embed(m.embed))
+			return fail(-ENOTSUP,
+			            "EAGLE-3 embed_tokens format is not supported on Metal");
 	}
 	if (own_head) {
 		rc = upload_f16_matrix(w.lm_head_w, H, DV, m.head);

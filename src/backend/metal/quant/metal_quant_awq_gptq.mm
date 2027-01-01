@@ -451,12 +451,6 @@ bool awq_gptq_mtl_supports_expert_weight(const void *raw, const MetalExpertWeigh
 /* Encoders                                                                   */
 /* -------------------------------------------------------------------------- */
 
-int awq_gptq_mtl_encode_embed(const void *, id<MTLComputeCommandEncoder>, const MetalWeight &,
-                              const int32_t *, id<MTLBuffer>, id<MTLBuffer>, uint32_t, uint32_t)
-{
-	return -ENOTSUP;
-}
-
 int awq_gptq_mtl_encode_matmul(const void *raw, id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x,
                                size_t x_byte_offset, uint32_t n_tokens, const MetalWeight &w,
                                id<MTLBuffer> bias, id<MTLBuffer> dummy_buf, id<MTLBuffer> y,
@@ -891,7 +885,7 @@ const MetalQuantOps kAwqGptqMetalOps = {
 	&awq_gptq_mtl_validate_bundle,
 	&awq_gptq_mtl_supports_weight,
 	&awq_gptq_mtl_supports_expert_weight,
-	&awq_gptq_mtl_encode_embed,
+	nullptr, /* encode_embed */
 	&awq_gptq_mtl_encode_matmul,
 	&awq_gptq_mtl_encode_moe_gate_up,
 	&awq_gptq_mtl_encode_moe_down,

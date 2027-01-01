@@ -112,6 +112,8 @@ int MetalBackend::run_mtp_step(const int32_t *token_ids, uint32_t pos, uint32_t 
 {
 	if (!mtp_.loaded || !token_ids || n_tokens == 0u || !token_embd_.valid())
 		return -EINVAL;
+	if (!quant_reg_.supports_embed(token_embd_))
+		return -ENOTSUP;
 	if (logits_out != nullptr && !lm_head_.valid())
 		return -EINVAL;
 	if (pos > max_seq_len_ || n_tokens > max_seq_len_ - pos)

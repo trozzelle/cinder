@@ -12,7 +12,7 @@
 #include "core/model_config.h"
 #include "formats/model_store.h"
 #include "formats/model_weight_manifest.h"
-#include "quant/ggml_dequant.h"
+#include "formats/weight_materializer.h"
 #include "quant/quant_format.h"
 
 #include <algorithm>
@@ -301,23 +301,18 @@ int MetalBackend::stream_expert_bias_row(const TensorView &tv, uint32_t global_e
                                          uint32_t rows, id<MTLBuffer> dst, uint32_t slot,
                                          uint64_t &copied)
 {
-	const uint8_t *ptr = nullptr;
-	size_t nbytes = 0u;
-	int rc = cached_store_->materialize_tensor(tv, moe_bias_scratch_, &ptr, &nbytes, nullptr);
-	if (rc != 0 || ptr == nullptr)
-		return (rc != 0) ? rc : -EINVAL;
-	const size_t row_bytes = ggml_row_nbytes(tv.type, rows);
-	const size_t byte_off = static_cast<size_t>(global_expert) * row_bytes;
-	if (row_bytes == 0u || byte_off > nbytes || row_bytes > nbytes - byte_off)
+	int rc = cinder::load_expert_vec_f32(*cached_store_, tv, global_expert, rows,
+	                                     moe_bias_plane_scratch_, moe_bias_f32_scratch_,
+	                                     nullptr);
+	if (rc != 0)
+		return rc;
+	if (moe_bias_f32_scratch_.size() != rows)
 		return -EINVAL;
 	float *out = static_cast<float *>([dst contents]) + static_cast<size_t>(slot) * rows;
-	if (tv.type == GgmlType::F32)
-		std::memcpy(out, ptr + byte_off, row_bytes);
-	else if (tv.type == GgmlType::F16 || tv.type == GgmlType::BF16)
-		dequantize_row(tv.type, ptr + byte_off, rows, out);
-	else
-		return -ENOTSUP;
-	copied += static_cast<uint64_t>(rows) * sizeof(float);
+	const size_t bytes = static_cast<size_t>(rows) * sizeof(float);
+	if (bytes > 0u)
+		std::memcpy(out, moe_bias_f32_scratch_.data(), bytes);
+	copied += static_cast<uint64_t>(bytes);
 	return 0;
 }
 

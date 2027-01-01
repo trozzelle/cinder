@@ -332,6 +332,13 @@ struct MetalQuantOps {
 				    id<MTLBuffer> block_counts,
 				    uint32_t max_hot_blocks,
 				    bool use_ids) = nullptr;
+
+	/*
+	 * Optional embedding-support override (nullable). MetalQuantRegistry::supports_embed()
+	 * returns false whenever encode_embed is null; otherwise it calls supports_embed if set,
+	 * or falls back to supports_weight.
+	 */
+	bool (*supports_embed)(const void *state, const MetalWeight &w) = nullptr;
 };
 
 class MetalQuantRegistry {
@@ -357,6 +364,7 @@ public:
 
 	bool supports_weight(const MetalWeight &w) const;
 	bool supports_expert_weight(const MetalExpertWeight &w) const;
+	bool supports_embed(const MetalWeight &w) const;
 	bool supports_grouped_moe(WeightFormat fmt) const;
 	bool supports_grouped_moe_layer(const MetalExpertWeight &gate_w,
 					const MetalExpertWeight &up_w,

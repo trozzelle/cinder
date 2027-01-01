@@ -130,16 +130,11 @@ int MetalBackend::upload_matrix_weight(const TensorView &tv, MetalWeight &out)
 	                            static_cast<uint32_t>(tv.dims[1]), out);
 }
 
-/*
- * Materializes a [K, R] matrix bundle once and slices contiguous row ranges of sizes
- * rows[0..n_slices-1], sharing PlaneLayout::InputVec buffers across slices.
- */
-int MetalBackend::upload_matrix_row_ranges(const TensorView &tv, const uint32_t *rows,
-                                           uint32_t n_slices, MetalWeight *const *outs,
-                                           uint64_t start_row)
+int MetalBackend::upload_planned_row_slices(const WeightBundle &wb, GgmlType fallback_type,
+                                            uint32_t K, const uint32_t *rows, uint32_t n_slices,
+                                            const std::vector<WeightSlicePlan> &plans,
+                                            MetalWeight *const *outs)
 {
-	if (n_slices == 0u || !rows || !outs)
-		return -EINVAL;
 	auto release_all = [&]() {
 		for (uint32_t s = 0u; s < n_slices; s++) {
 			if (outs[s])
@@ -147,75 +142,69 @@ int MetalBackend::upload_matrix_row_ranges(const TensorView &tv, const uint32_t 
 		}
 	};
 	release_all();
-	if (tv.ndims < 2u || tv.dims[0] == 0u ||
-	    tv.dims[0] > std::numeric_limits<uint32_t>::max() ||
-	    tv.dims[1] > std::numeric_limits<uint32_t>::max())
-		return -EINVAL;
-	uint64_t total_rows = 0u;
-	for (uint32_t s = 0u; s < n_slices; s++) {
-		if (!outs[s] || rows[s] == 0u)
-			return -EINVAL;
-		total_rows += rows[s];
-	}
-	if (start_row > tv.dims[1] || total_rows > tv.dims[1] - start_row)
+	if (plans.size() != n_slices || wb.n_planes == 0u || wb.n_planes > kMaxWeightPlanes)
 		return -EINVAL;
 
-	WeightBundle wb{};
-	int rc = active_store_->materialize_bundle(tv, plane_scratch_, wb, nullptr);
-	if (rc != 0)
-		return rc;
-	if (!wb.materialized || wb.n_planes == 0u || wb.n_planes > kMaxWeightPlanes)
-		return -EINVAL;
-	rc = quant_reg_.validate_bundle(wb, static_cast<uint32_t>(tv.dims[0]),
-	                                static_cast<uint32_t>(tv.dims[1]), false);
-	if (rc != 0)
-		return rc;
+	/* Bind and validate every slice before allocating any MTLBuffer. */
+	std::vector<WeightBundle> sliced(n_slices);
+	for (uint32_t s = 0u; s < n_slices; s++) {
+		int rc = bind_weight_slice(wb, plans[s], sliced[s]);
+		if (rc != 0)
+			return rc;
+		if (!sliced[s].materialized || sliced[s].n_planes != wb.n_planes)
+			return -EINVAL;
+		rc = quant_reg_.validate_bundle(sliced[s], K, rows[s], false);
+		if (rc != 0)
+			return rc;
+		for (uint32_t p = 0u; p < sliced[s].n_planes; p++) {
+			const WeightPlane &pl = sliced[s].planes[p];
+			const PlaneSliceSpan &sp = plans[s].spans[p];
+			if (!pl.data || sp.byte_len == 0u)
+				return -EINVAL;
+		}
+	}
 
 	for (uint32_t s = 0u; s < n_slices; s++) {
 		MetalWeight &dst = *outs[s];
-		dst.format = wb.format;
-		dst.type = (wb.ggml_type != GgmlType::Unknown) ? wb.ggml_type : tv.type;
-		dst.n_planes = wb.n_planes;
-		dst.bits = wb.bits;
-		dst.group_size = wb.group_size;
-		dst.format_flags = wb.format_flags;
-		dst.format_meta[0] = wb.format_meta[0];
-		dst.format_meta[1] = wb.format_meta[1];
-		dst.K = static_cast<uint32_t>(tv.dims[0]);
+		const WeightBundle &sb = sliced[s];
+		dst.format = sb.format;
+		dst.type = (sb.ggml_type != GgmlType::Unknown) ? sb.ggml_type : fallback_type;
+		dst.n_planes = sb.n_planes;
+		dst.bits = sb.bits;
+		dst.group_size = sb.group_size;
+		dst.format_flags = sb.format_flags;
+		dst.format_meta[0] = sb.format_meta[0];
+		dst.format_meta[1] = sb.format_meta[1];
+		dst.K = K;
 		dst.R = rows[s];
 	}
 
 	for (uint32_t p = 0u; p < wb.n_planes; p++) {
-		const WeightPlane &pl = wb.planes[p];
-		uint64_t row_begin = start_row;
 		id<MTLBuffer> shared_in = nil;
-		size_t shared_off = 0u, shared_bytes = 0u;
+		uint8_t shared_src_plane = 0u;
+		size_t shared_off = 0u;
+		size_t shared_bytes = 0u;
 		for (uint32_t s = 0u; s < n_slices; s++) {
-			size_t off = 0u;
-			size_t bytes = 0u;
-			uint16_t phase = 0u;
-			rc = weight_plane_row_slice_span(pl, tv.dims[1], row_begin, rows[s], off,
-			                                 bytes, &phase);
-			if (!pl.data || rc != 0) {
-				release_all();
-				return (rc != 0) ? rc : -EINVAL;
-			}
+			const WeightPlane &pl = sliced[s].planes[p];
+			const PlaneSliceSpan &sp = plans[s].spans[p];
 			id<MTLBuffer> buf = nil;
 			if (pl.layout == PlaneLayout::InputVec && shared_in != nil &&
-			    off == shared_off && bytes == shared_bytes) {
+			    sp.src_plane == shared_src_plane && sp.byte_off == shared_off &&
+			    sp.byte_len == shared_bytes) {
 				/* Share auxiliary input vector (e.g., EXL3 suh [K]) with balanced retain. */
 				buf = [shared_in retain];
 				rt_.residency().track(buf);
 			} else {
-				buf = upload_raw_buf(pl.data + off, bytes);
+				buf = upload_raw_buf(pl.data, sp.byte_len);
 				if (buf == nil) {
 					release_all();
 					return -ENOMEM;
 				}
 				if (s == 0u && pl.layout == PlaneLayout::InputVec) {
 					shared_in = buf;
-					shared_off = off;
-					shared_bytes = bytes;
+					shared_src_plane = sp.src_plane;
+					shared_off = sp.byte_off;
+					shared_bytes = sp.byte_len;
 				}
 			}
 			MetalWeight &dst = *outs[s];
@@ -223,11 +212,10 @@ int MetalBackend::upload_matrix_row_ranges(const TensorView &tv, const uint32_t 
 			dst.plane_dtypes[p] = pl.dtype;
 			dst.plane_layouts[p] = pl.layout;
 			dst.row_bytes[p] = pl.row_bytes;
-			dst.plane_bytes[p] = bytes;
+			dst.plane_bytes[p] = sp.byte_len;
 			dst.tile_r[p] = pl.tile_r;
 			dst.tile_k[p] = pl.tile_k;
-			dst.tile_row_phase[p] = phase;
-			row_begin += rows[s];
+			dst.tile_row_phase[p] = pl.tile_row_phase;
 		}
 	}
 
@@ -238,6 +226,65 @@ int MetalBackend::upload_matrix_row_ranges(const TensorView &tv, const uint32_t 
 		}
 	}
 	return 0;
+}
+
+/*
+ * Materializes a [K, R] matrix bundle once, plans row slices via plan_nway_row_split(),
+ * and binds/uploads slices sharing PlaneLayout::InputVec buffers across slices.
+ */
+int MetalBackend::upload_matrix_row_ranges(const TensorView &tv, const uint32_t *rows,
+                                           uint32_t n_slices, MetalWeight *const *outs,
+                                           uint64_t start_row, SlicePlanStatus *out_plan_status)
+{
+	if (out_plan_status)
+		*out_plan_status = SlicePlanStatus::HardError;
+	if (n_slices == 0u || !rows || !outs)
+		return -EINVAL;
+	for (uint32_t s = 0u; s < n_slices; s++) {
+		if (outs[s])
+			free_weight(*outs[s]);
+	}
+	if (tv.ndims < 2u || tv.dims[0] == 0u || tv.dims[1] == 0u ||
+	    tv.dims[0] > std::numeric_limits<uint32_t>::max() ||
+	    tv.dims[1] > std::numeric_limits<uint32_t>::max())
+		return -EINVAL;
+	uint64_t total_rows = 0u;
+	for (uint32_t s = 0u; s < n_slices; s++) {
+		if (!outs[s] || rows[s] == 0u)
+			return -EINVAL;
+		if (start_row > tv.dims[1] || total_rows > tv.dims[1] - start_row ||
+		    rows[s] > tv.dims[1] - start_row - total_rows)
+			return -EINVAL;
+		total_rows += rows[s];
+	}
+
+	WeightBundle wb{};
+	int rc = active_store_->materialize_bundle(tv, plane_scratch_, wb, nullptr);
+	if (rc != 0)
+		return rc;
+	if (!wb.materialized || wb.n_planes == 0u || wb.n_planes > kMaxWeightPlanes)
+		return -EINVAL;
+	const uint32_t K = static_cast<uint32_t>(tv.dims[0]);
+	const uint32_t R = static_cast<uint32_t>(tv.dims[1]);
+	rc = quant_reg_.validate_bundle(wb, K, R, false);
+	if (rc != 0)
+		return rc;
+
+	std::vector<WeightSlicePlan> plans;
+	int plan_err = 0;
+	const SlicePlanStatus status =
+		plan_nway_row_split(wb, K, R, start_row, rows, n_slices, plans, &plan_err);
+	if (out_plan_status)
+		*out_plan_status = status;
+	if (status == SlicePlanStatus::Unsliceable)
+		return -ENOTSUP;
+	if (status == SlicePlanStatus::HardError)
+		return (plan_err != 0) ? plan_err : -EINVAL;
+
+	rc = upload_planned_row_slices(wb, tv.type, K, rows, n_slices, plans, outs);
+	if (rc != 0 && out_plan_status)
+		*out_plan_status = SlicePlanStatus::HardError;
+	return rc;
 }
 
 int MetalBackend::upload_matrix_split_rows(const TensorView &tv, uint32_t rows_a, uint32_t rows_b,
@@ -254,14 +301,42 @@ int MetalBackend::upload_matrix_split_or_fused(const TensorView &tv, uint32_t ro
                                                bool &has_fused)
 {
 	has_fused = false;
-	int rc = upload_matrix_split_rows(tv, rows_a, rows_b, out_a, out_b);
-	if (rc == 0 || rc != -ENOTSUP)
-		return rc;
-	const uint64_t total_rows = static_cast<uint64_t>(rows_a) + static_cast<uint64_t>(rows_b);
-	if (tv.ndims < 2u || tv.dims[1] != total_rows ||
-	    total_rows > std::numeric_limits<uint32_t>::max())
+	free_weight(out_a);
+	free_weight(out_b);
+	free_weight(out_fused);
+	if (tv.ndims < 2u || tv.dims[0] == 0u || tv.dims[1] == 0u ||
+	    tv.dims[0] > std::numeric_limits<uint32_t>::max() ||
+	    tv.dims[1] > std::numeric_limits<uint32_t>::max() || rows_a == 0u || rows_b == 0u)
 		return -EINVAL;
-	rc = upload_matrix_weight(tv, out_fused);
+	const uint64_t total_rows = static_cast<uint64_t>(rows_a) + static_cast<uint64_t>(rows_b);
+	if (tv.dims[1] != total_rows || total_rows > std::numeric_limits<uint32_t>::max())
+		return -EINVAL;
+
+	WeightBundle wb{};
+	int rc = active_store_->materialize_bundle(tv, plane_scratch_, wb, nullptr);
+	if (rc != 0)
+		return rc;
+	if (!wb.materialized || wb.n_planes == 0u || wb.n_planes > kMaxWeightPlanes)
+		return -EINVAL;
+	const uint32_t K = static_cast<uint32_t>(tv.dims[0]);
+	const uint32_t R = static_cast<uint32_t>(tv.dims[1]);
+	rc = quant_reg_.validate_bundle(wb, K, R, false);
+	if (rc != 0)
+		return rc;
+
+	const uint32_t rows[2] = {rows_a, rows_b};
+	std::vector<WeightSlicePlan> plans;
+	int plan_err = 0;
+	const SlicePlanStatus status =
+		plan_nway_row_split(wb, K, R, 0u, rows, 2u, plans, &plan_err);
+	if (status == SlicePlanStatus::HardError)
+		return (plan_err != 0) ? plan_err : -EINVAL;
+	if (status == SlicePlanStatus::Ready) {
+		MetalWeight *const outs[2] = {&out_a, &out_b};
+		return upload_planned_row_slices(wb, tv.type, K, rows, 2u, plans, outs);
+	}
+
+	rc = upload_matrix_bundle(wb, tv.type, K, R, out_fused);
 	if (rc != 0)
 		return rc;
 	has_fused = true;
@@ -271,8 +346,11 @@ int MetalBackend::upload_matrix_split_or_fused(const TensorView &tv, uint32_t ro
 }
 
 /* Splits a fused [d_model, q_dim + 2 * kv_dim] QKV projection (and its bias) into the separate q / k / v weights. */
-int MetalBackend::upload_fused_qkv(const FullAttnWeightManifest &a, MetalLayerWeights &lw)
+int MetalBackend::upload_fused_qkv(const FullAttnWeightManifest &a, MetalLayerWeights &lw,
+                                   SlicePlanStatus *out_plan_status)
 {
+	if (out_plan_status)
+		*out_plan_status = SlicePlanStatus::HardError;
 	const uint32_t q_rows = cfg_.n_heads * lw.head_dim;
 	const uint32_t kv_rows = lw.n_kv_heads * lw.head_dim;
 	if (a.qkv->ndims < 2u || a.qkv->dims[1] != static_cast<uint64_t>(q_rows) + 2u * kv_rows)
@@ -280,7 +358,7 @@ int MetalBackend::upload_fused_qkv(const FullAttnWeightManifest &a, MetalLayerWe
 
 	const uint32_t rows[3] = {q_rows, kv_rows, kv_rows};
 	MetalWeight *const outs[3] = {&lw.attn_q, &lw.attn_k, &lw.attn_v};
-	int rc = upload_matrix_row_ranges(*a.qkv, rows, 3u, outs);
+	int rc = upload_matrix_row_ranges(*a.qkv, rows, 3u, outs, 0u, out_plan_status);
 	if (rc != 0 || !a.qkv_bias)
 		return rc;
 

@@ -237,6 +237,8 @@ int SidecarMetalHost::Impl::build_dflash2(const DFlash2ModelStore &store,
 	    !(same_width && sidecar_metal_internal::valid_borrowed_embed(target_emb, H, V)))
 		return fail(-EINVAL, "DFlash2 checkpoint has no embed_tokens and no target "
 		                     "embedding of its width/vocab");
+	if (!own_embed && !qreg.supports_embed(*target_emb))
+		return fail(-ENOTSUP, "DFlash2 target embedding format is not supported on Metal");
 	if (!own_head &&
 	    !(same_width && sidecar_metal_internal::valid_borrowed_head(target_head, H, V)))
 		return fail(-EINVAL, "DFlash2 checkpoint has no lm_head and no target "
@@ -353,6 +355,9 @@ int SidecarMetalHost::Impl::build_dflash2(const DFlash2ModelStore &store,
 		rc = upload_f16_matrix(w.embed_tokens_w, H, V, m.embed);
 		if (rc != 0)
 			return fail(rc, "DFlash2: uploading embed_tokens failed");
+		if (!qreg.supports_embed(m.embed))
+			return fail(-ENOTSUP,
+			            "DFlash2 embed_tokens format is not supported on Metal");
 	}
 	if (own_head) {
 		rc = build_dflash2_head(w.lm_head_w, V, H, m);
