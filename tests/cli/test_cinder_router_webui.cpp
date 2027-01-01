@@ -71,8 +71,9 @@ HttpResp http_request(uint16_t port, const std::string &method, const std::strin
 		return out;
 	}
 
-	std::string req = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1:" +
-	                  std::to_string(port) + "\r\nConnection: close\r\n";
+	std::string req = method + " " + path +
+	                  " HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+	                  "\r\nConnection: close\r\n";
 	for (const auto &kv : extra_headers)
 		req += kv.first + ": " + kv.second + "\r\n";
 	if (!body.empty())
