@@ -10,7 +10,14 @@
 #include "base/http_transport/internal/http_transport_internal.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <limits>
+#include <string>
+#include <string_view>
+#include <sys/types.h>
+#include <utility>
 
 namespace cinder::http
 {

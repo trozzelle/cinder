@@ -13,12 +13,15 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <ctime>
 #include <random>
 #include <string>
 #include <string_view>
 #include <unistd.h>
+#include <utility>
 
 namespace cinder::log
 {

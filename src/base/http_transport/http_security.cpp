@@ -12,10 +12,16 @@
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <netinet/in.h>
+#include <string>
+#include <string_view>
 #include <sys/socket.h>
+#include <unordered_map>
+#include <utility>
 
 namespace cinder::http
 {

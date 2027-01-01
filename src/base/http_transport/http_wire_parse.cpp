@@ -11,10 +11,18 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
+#include <csignal>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <poll.h>
+#include <string>
+#include <string_view>
 #include <sys/socket.h>
+#include <sys/types.h>
+#include <utility>
 
 namespace cinder::http
 {

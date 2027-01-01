@@ -10,12 +10,19 @@
 #include "base/http_transport/internal/http_transport_internal.h"
 
 #include <cerrno>
+#include <chrono>
+#include <csignal>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <fcntl.h>
 #include <limits>
 #include <poll.h>
+#include <string>
+#include <string_view>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/types.h>
 
 namespace cinder::http
 {

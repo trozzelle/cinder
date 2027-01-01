@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import fnmatch
 import pathlib
+import posixpath
 import re
 import sys
 import tempfile
@@ -446,27 +447,133 @@ def check_no_duplicate_http_transport(
         for ext in ("*.h", "*.hpp", "*.cpp", "*.mm"):
             files.extend(d.rglob(ext))
 
+    fn_owners: dict[str, list[tuple[str, int]]] = {}
+    class_owners: list[tuple[str, int, str]] = []
+
     for p in sorted(set(files)):
         rel = p.relative_to(root).as_posix()
-        if (
-            rel == "src/base/http_transport.h"
-            or rel.startswith("src/base/http_transport/")
-            or rel in allowlist
-        ):
+        if rel in allowlist:
             continue
+        is_owner = rel == "src/base/http_transport.h" or rel.startswith(
+            "src/base/http_transport/"
+        )
         src = p.read_text(encoding="utf-8")
         code = strip_c_comments(src)
         for name, ln, body in extract_fn_defs_with_bodies(src):
             if name in HTTP_TRANSPORT_SYMBOLS:
-                if _is_scope_forwarding_wrapper(rel, name, body):
-                    continue
-                errs.append(
-                    f"{rel}:{ln}: duplicate HTTP/auth/CORS definition '{name}' outside src/base/http_transport{{.h,/}}"
-                )
+                if is_owner:
+                    fn_owners.setdefault(name, []).append((rel, ln))
+                else:
+                    if _is_scope_forwarding_wrapper(rel, name, body):
+                        continue
+                    errs.append(
+                        f"{rel}:{ln}: duplicate HTTP/auth/CORS definition '{name}' outside src/base/http_transport{{.h,/}}"
+                    )
         for ln, txt in find_line_matches(code, class_pat):
+            if is_owner:
+                class_owners.append((rel, ln, txt))
+            else:
+                errs.append(
+                    f"{rel}:{ln}: duplicate IncrementalChunkDecoder definition outside src/base/http_transport{{.h,/}}: {txt}"
+                )
+
+    for name, locs in sorted(fn_owners.items()):
+        if len(locs) > 1:
+            where = ", ".join(f"{r}:{l}" for r, l in locs)
+            first_rel, first_ln = locs[0]
             errs.append(
-                f"{rel}:{ln}: duplicate IncrementalChunkDecoder definition outside src/base/http_transport{{.h,/}}: {txt}"
+                f"{first_rel}:{first_ln}: duplicate HTTP/auth/CORS definition '{name}' within src/base/http_transport{{.h,/}} ({where})"
             )
+    if len(class_owners) > 1:
+        where = ", ".join(f"{r}:{l}" for r, l, _ in class_owners)
+        first_rel, first_ln, txt = class_owners[0]
+        errs.append(
+            f"{first_rel}:{first_ln}: duplicate IncrementalChunkDecoder definition within src/base/http_transport{{.h,/}} ({where}): {txt}"
+        )
+    return errs
+
+
+def check_forbidden_includes(
+    relpath: str, src: str, forbidden: list[str], allow: set[str] | None = None
+) -> list[str]:
+    code = strip_c_comments(src)
+    errs: list[str] = []
+    allowed = allow or set()
+    inc_pat = re.compile(r'^\s*#\s*include\s*["<]([^">]+)[">]')
+    for ln, line in enumerate(code.splitlines(), start=1):
+        m = inc_pat.match(line)
+        if not m:
+            continue
+        hdr = m.group(1).strip()
+        hdr_norm = posixpath.normpath(hdr.replace("\\", "/"))
+        if hdr_norm.startswith("./"):
+            hdr_norm = hdr_norm[2:]
+        base = pathlib.PurePosixPath(hdr_norm).name
+        if base in allowed:
+            continue
+        for bad in forbidden:
+            if "/" in bad:
+                matched = fnmatch.fnmatchcase(hdr_norm, bad) or fnmatch.fnmatchcase(
+                    hdr_norm, "*/" + bad
+                )
+            else:
+                matched = fnmatch.fnmatchcase(base, bad)
+            if matched:
+                errs.append(f'{relpath}:{ln}: forbidden cross-module include "{hdr}"')
+                break
+    return errs
+
+
+def check_base_internal_header_isolation(root: pathlib.Path) -> list[str]:
+    """Enforce incoming include isolation for src/base/{http_transport,log,net_socket}/internal/*
+    from outside each header's owning src/base/<submod>/ directory."""
+    errs: list[str] = []
+    source_exts = {".h", ".hpp", ".c", ".cc", ".cpp", ".m", ".mm"}
+    dir_boundaries = (
+        (
+            "src/base/http_transport/",
+            [
+                "base/http_transport/internal/*",
+                "http_transport/internal/*",
+                "http_transport_internal.h",
+            ],
+        ),
+        (
+            "src/base/log/",
+            [
+                "base/log/internal/*",
+                "log/internal/*",
+                "log_internal.h",
+            ],
+        ),
+        (
+            "src/base/net_socket/",
+            [
+                "base/net_socket/internal/*",
+                "net_socket/internal/*",
+                "net_socket_internal.h",
+            ],
+        ),
+    )
+    for top in ("src", "apps"):
+        tpath = root / top
+        if not tpath.is_dir():
+            continue
+        for path in sorted(p for p in tpath.rglob("*") if p.is_file() and p.suffix in source_exts):
+            rel = path.relative_to(root).as_posix()
+            parts = pathlib.PurePosixPath(rel).parts
+            forbidden: list[str] = []
+            for own_prefix, patterns in dir_boundaries:
+                if not rel.startswith(own_prefix):
+                    forbidden.extend(patterns)
+            if len(parts) == 3 and parts[:2] == ("src", "base"):
+                forbidden.append("internal/*")
+            if forbidden:
+                errs.extend(
+                    check_forbidden_includes(
+                        rel, path.read_text(encoding="utf-8"), forbidden, set()
+                    )
+                )
     return errs
 
 
@@ -1035,23 +1142,28 @@ def check_centralized_bound_engine_options(
 
 
 def _zero_gpu_entries(root: pathlib.Path) -> tuple[str, ...]:
+    source_exts = (".h", ".hpp", ".c", ".cc", ".cpp", ".m", ".mm")
+
+    def append_dir(entries: list[str], rel_dir: str) -> None:
+        d = root / rel_dir
+        if d.is_dir():
+            for p in sorted(d.rglob("*")):
+                if p.is_file() and p.suffix in source_exts:
+                    entries.append(p.relative_to(root).as_posix())
+
     entries: list[str] = ["src/core/engine_options.h"]
-    eng_opt_dir = root / "src/core/engine_options"
-    if eng_opt_dir.is_dir():
-        for p in sorted(eng_opt_dir.rglob("*")):
-            if p.is_file() and p.suffix in (".h", ".hpp", ".c", ".cc", ".cpp", ".m", ".mm"):
-                entries.append(p.relative_to(root).as_posix())
+    append_dir(entries, "src/core/engine_options")
     entries.extend(
         (
             "src/fit/cli_options.h",
             "src/base/http_transport.h",
         )
     )
-    http_dir = root / "src/base/http_transport"
-    if http_dir.is_dir():
-        for p in sorted(http_dir.rglob("*")):
-            if p.is_file() and p.suffix in (".h", ".hpp", ".c", ".cc", ".cpp", ".m", ".mm"):
-                entries.append(p.relative_to(root).as_posix())
+    append_dir(entries, "src/base/http_transport")
+    entries.append("src/base/net_socket.h")
+    append_dir(entries, "src/base/net_socket")
+    entries.append("src/base/log.h")
+    append_dir(entries, "src/base/log")
     return tuple(entries)
 
 
@@ -1059,10 +1171,20 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
     errors: list[str] = []
     for req in (
         "src/base/http_transport.h",
+        "src/base/http_transport/internal/http_transport_internal.h",
         "src/base/http_transport/http_wire_parse.cpp",
         "src/base/http_transport/http_framing_sse.cpp",
         "src/base/http_transport/http_wire_send.cpp",
         "src/base/http_transport/http_security.cpp",
+        "src/base/net_socket.h",
+        "src/base/net_socket/internal/net_socket_internal.h",
+        "src/base/net_socket/net_socket_listen.cpp",
+        "src/base/net_socket/net_socket_client.cpp",
+        "src/base/log.h",
+        "src/base/log/internal/log_internal.h",
+        "src/base/log/log_core.cpp",
+        "src/base/log/log_format_redact.cpp",
+        "src/base/log/log_sinks.cpp",
         "src/core/engine_options.h",
         "src/core/engine_options/option_specs.cpp",
     ):
@@ -1070,6 +1192,7 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
             errors.append(f"missing expected file: {req}")
 
     errors.extend(check_no_thread_local_reply(root))
+    errors.extend(check_base_internal_header_isolation(root))
     errors.extend(check_no_duplicate_http_transport(root))
     errors.extend(check_transitive_zero_gpu_headers(root, _zero_gpu_entries(root)))
     errors.extend(check_option_schema_dups(root))
@@ -1110,17 +1233,57 @@ def run_self_tests() -> None:
     )
     base = {
         "src/base/net_socket.h": "#pragma once\n#include <string>\n",
-        "src/base/http_transport.h": '#pragma once\n#include "base/net_socket.h"\n',
+        "src/base/net_socket/internal/net_socket_internal.h": (
+            '#pragma once\n#include "base/net_socket.h"\n'
+        ),
+        "src/base/net_socket/net_socket_listen.cpp": (
+            '#include "base/net_socket.h"\n'
+            '#include "base/net_socket/internal/net_socket_internal.h"\n'
+        ),
+        "src/base/net_socket/net_socket_client.cpp": (
+            '#include "base/net_socket.h"\n'
+            '#include "internal/net_socket_internal.h"\n'
+        ),
+        "src/base/log.h": "#pragma once\n#include <string>\n",
+        "src/base/log/internal/log_internal.h": (
+            '#pragma once\n#include "base/log.h"\n'
+        ),
+        "src/base/log/log_core.cpp": (
+            '#include "base/log.h"\n'
+            '#include "base/log/internal/log_internal.h"\n'
+        ),
+        "src/base/log/log_format_redact.cpp": (
+            '#include "base/log.h"\n'
+            '#include "internal/log_internal.h"\n'
+        ),
+        "src/base/log/log_sinks.cpp": (
+            '#include "base/log.h"\n'
+            '#include "base/log/internal/log_internal.h"\n'
+        ),
+        "src/base/http_transport.h": (
+            '#pragma once\n#include "base/net_socket.h"\n'
+            "class IncrementalChunkDecoder {\n};\n"
+        ),
         "src/base/http_transport/internal/http_transport_internal.h": (
             '#pragma once\n#include "base/http_transport.h"\n'
         ),
         "src/base/http_transport/http_wire_parse.cpp": (
             '#include "base/http_transport.h"\n'
             '#include "base/http_transport/internal/http_transport_internal.h"\n'
+            "int read_http_request() { return 0; }\n"
+        ),
+        "src/base/http_transport/http_framing_sse.cpp": (
+            '#include "base/http_transport.h"\n'
+            '#include "internal/http_transport_internal.h"\n'
+        ),
+        "src/base/http_transport/http_wire_send.cpp": (
+            '#include "base/http_transport.h"\n'
+            '#include "base/http_transport/internal/http_transport_internal.h"\n'
         ),
         "src/base/http_transport/http_security.cpp": (
             '#include "base/http_transport.h"\n'
             '#include "base/http_transport/internal/http_transport_internal.h"\n'
+            "bool constant_time_equals(std::string_view, std::string_view) { return true; }\n"
         ),
         "src/core/kv_types.h": "#pragma once\n#include <cstdint>\n",
         "src/core/engine_options.h": '#pragma once\n#include "core/kv_types.h"\n',
@@ -1166,6 +1329,7 @@ def run_self_tests() -> None:
             _write_tree(root, files)
             errs: list[str] = []
             errs.extend(check_no_thread_local_reply(root, allowlist=frozenset()))
+            errs.extend(check_base_internal_header_isolation(root))
             errs.extend(check_no_duplicate_http_transport(root, allowlist=frozenset()))
             errs.extend(check_transitive_zero_gpu_headers(root, _zero_gpu_entries(root)))
             errs.extend(check_option_schema_dups(root, allowlist=frozenset()))
@@ -1567,7 +1731,8 @@ def run_self_tests() -> None:
     )
     assert len(errs) == 1 and "src/core/engine_options.cpp" in errs[0] and "exceeds limit (6)" in errs[0], errs
 
-    # Split src/base/http_transport/ negative checks (duplicates + transitive zero-GPU).
+    # Split src/base/{http_transport,log,net_socket}/ negative checks:
+    # duplicates (outside and intra-module), transitive zero-GPU, and internal-header isolation.
     errs = check_all(
         with_file(
             "src/base/other.cpp",
@@ -1589,6 +1754,24 @@ def run_self_tests() -> None:
         )
     )
     assert len(errs) == 1 and "src/base/http_transport.cpp" in errs[0] and "read_http_request" in errs[0], errs
+    # Intra-module duplicate across two files inside src/base/http_transport/.
+    errs = check_all(
+        with_file(
+            "src/base/http_transport/http_wire_send.cpp",
+            '#include "base/http_transport.h"\n'
+            "bool constant_time_equals(std::string_view, std::string_view) { return false; }\n",
+        )
+    )
+    assert len(errs) == 1 and "constant_time_equals" in errs[0] and "http_wire_send.cpp" in errs[0], errs
+    errs = check_all(
+        with_file(
+            "src/base/http_transport/internal/http_transport_internal.h",
+            '#pragma once\n#include "base/http_transport.h"\nclass IncrementalChunkDecoder {\n};\n',
+        )
+    )
+    assert len(errs) == 1 and "IncrementalChunkDecoder" in errs[0] and "http_transport_internal.h" in errs[0], errs
+
+    # Transitive zero-GPU checks across http_transport, net_socket, and log.
     errs = check_all(
         with_file(
             "src/base/http_transport/http_wire_parse.cpp",
@@ -1603,6 +1786,71 @@ def run_self_tests() -> None:
         )
     )
     assert any("http_security.cpp" in e and "macrdna/metal.h" in e for e in errs), errs
+    errs = check_all(
+        with_file(
+            "src/base/net_socket/net_socket_listen.cpp",
+            '#include "scheduler.h"\n',
+        )
+    )
+    assert any("net_socket_listen.cpp" in e and "scheduler.h" in e for e in errs), errs
+    errs = check_all(
+        with_file(
+            "src/base/net_socket/internal/net_socket_internal.h",
+            "#pragma once\n#include <hip/hip_runtime.h>\n",
+        )
+    )
+    assert any("net_socket_internal.h" in e and "hip/hip_runtime.h" in e for e in errs), errs
+    errs = check_all(
+        with_file(
+            "src/base/log/log_core.cpp",
+            "#include <macrdna/metal.h>\n",
+        )
+    )
+    assert any("log_core.cpp" in e and "macrdna/metal.h" in e for e in errs), errs
+    errs = check_all(
+        with_file(
+            "src/base/log.h",
+            '#pragma once\n#include "backend_metal.h"\n',
+        )
+    )
+    assert any("log.h" in e and "backend_metal.h" in e for e in errs), errs
+
+    # Positive + negative src/base/{http_transport,log,net_socket}/internal/* isolation checks.
+    assert (
+        check_all(
+            with_file(
+                "src/server/server.cpp",
+                '#include "base/http_transport.h"\n#include "internal/server_impl.h"\nvoid ok() {}\n',
+            )
+        )
+        == []
+    )
+    for bad_rel, inc_line in (
+        ("src/base/http_transport.h", '#include "base/http_transport/internal/http_transport_internal.h"\n'),
+        ("src/base/http_transport.h", '#include "http_transport/internal/http_transport_internal.h"\n'),
+        ("src/base/http_transport.h", '#include "internal/http_transport_internal.h"\n'),
+        ("src/base/http_transport.h", '#include "internal/other.h"\n'),
+        ("src/base/log.h", '#include "internal/other.h"\n'),
+        ("src/base/net_socket.h", '#include "net_socket/internal/net_socket_internal.h"\n'),
+        ("src/base/log/log_core.cpp", '#include "base/http_transport/internal/http_transport_internal.h"\n'),
+        ("src/base/log/log_core.cpp", '#include "../http_transport/internal/other.h"\n'),
+        ("src/base/net_socket/net_socket_client.cpp", '#include "base/log/internal/log_internal.h"\n'),
+        ("src/base/net_socket/net_socket_client.cpp", '#include "log_internal.h"\n'),
+        ("src/base/http_transport/http_wire_parse.cpp", '#include "../net_socket/internal/net_socket_internal.h"\n'),
+        ("src/server/server.cpp", '#include "base/http_transport/internal/http_transport_internal.h"\n'),
+        ("src/server/server.cpp", '#include "base/log/internal/log_internal.h"\n'),
+        ("src/server/server.cpp", '#include "net_socket/internal/net_socket_internal.h"\n'),
+        ("src/server/server.cpp", '#include "net_socket_internal.h"\n'),
+        ("apps/cinder/main.cpp", '#include "base/http_transport/internal/http_transport_internal.h"\n'),
+        ("apps/cinder/main.cpp", '#include "log/internal/log_internal.h"\n'),
+        ("apps/cinder/main.cpp", '#include "http_transport_internal.h"\n'),
+    ):
+        errs = check_all(with_file(bad_rel, inc_line))
+        assert len(errs) == 1 and bad_rel in errs[0] and "forbidden cross-module include" in errs[0], (
+            bad_rel,
+            inc_line,
+            errs,
+        )
 
 
 if SELF_TEST:

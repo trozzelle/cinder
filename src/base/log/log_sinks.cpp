@@ -10,6 +10,8 @@
 #include "base/log/internal/log_internal.h"
 
 #include <cerrno>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -17,8 +19,10 @@
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
 #include <unordered_map>
+#include <utility>
 
 #ifdef __APPLE__
 #include <os/log.h>
