@@ -9,10 +9,13 @@
 
 #include "core/model_config.h"
 #include "quant/quant_format.h"
+#include "quant/quant_slice_plan.h"
 
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace cinder::cpu_internal
 {
@@ -57,13 +60,58 @@ inline void apply_logit_softcap(float *data, size_t count, float cap)
 		data[i] = cap * std::tanh(data[i] / cap);
 }
 
-inline TensorView expert_slice_2d(const TensorView &t3d, uint32_t expert_idx, uint64_t row_off = 0u,
-                                  uint64_t n_rows = 0u)
+inline TensorView make_sliced_tensor_view(const TensorView &src, uint64_t K, uint64_t n_rows,
+                                          const WeightBundle &bound)
 {
-	TensorView v{};
-	if (slice_weight_expert_2d(t3d, expert_idx, row_off, n_rows, v) == 0)
-		return v;
-	return v;
+	TensorView res = src;
+	res.ndims = 2u;
+	res.dims[0] = K;
+	res.dims[1] = n_rows;
+	res.dims[2] = 1u;
+	res.dims[3] = 1u;
+	res.bundle = bound;
+	res.data = bound.planes[0].data;
+	res.nbytes = bound.planes[0].nbytes;
+	return res;
+}
+
+inline SlicePlanStatus try_split_tensor_rows(const TensorView &src, uint64_t expected_K,
+                                             uint64_t expected_R, uint64_t base_row_off,
+                                             const uint32_t *part_rows, uint32_t n_parts,
+                                             std::vector<TensorView> &out_views, int &out_err)
+{
+	out_views.clear();
+	out_err = -EINVAL;
+	if (src.ndims != 2u || src.dims[0] != expected_K || src.dims[1] != expected_R ||
+	    expected_K == 0u || expected_R == 0u) {
+		return SlicePlanStatus::HardError;
+	}
+	const WeightBundle wb = weight_bundle_from_tensor_view(src);
+	if (wb.format != src.format || wb.ggml_type != src.type)
+		return SlicePlanStatus::HardError;
+	const int vrc = validate_materialized_weight_bundle(wb, expected_K, expected_R);
+	if (vrc != 0) {
+		out_err = vrc;
+		return SlicePlanStatus::HardError;
+	}
+	std::vector<WeightSlicePlan> plans;
+	const SlicePlanStatus st = plan_nway_row_split(wb, expected_K, expected_R, base_row_off,
+	                                               part_rows, n_parts, plans, &out_err);
+	if (st != SlicePlanStatus::Ready)
+		return st;
+	out_views.resize(n_parts);
+	for (uint32_t i = 0u; i < n_parts; i++) {
+		WeightBundle bound{};
+		const int brc = bind_weight_slice(wb, plans[i], bound);
+		if (brc != 0) {
+			out_views.clear();
+			out_err = brc;
+			return SlicePlanStatus::HardError;
+		}
+		out_views[i] = make_sliced_tensor_view(src, expected_K, part_rows[i], bound);
+	}
+	out_err = 0;
+	return SlicePlanStatus::Ready;
 }
 
 void write_floats_wire(uint8_t *dst, const float *src, size_t n_elems, bool wire_f32);

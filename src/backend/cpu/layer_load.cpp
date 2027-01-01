@@ -13,6 +13,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -237,18 +238,27 @@ int CpuRefBackend::load_layer_from_manifest(const ModelStore &store, const Layer
 				const uint64_t idx_q_out =
 					static_cast<uint64_t>(cfg_.indexer_n_heads) *
 					cfg_.indexer_head_dim;
-				lw.indexer_q_proj = slice_matrix_rows(*iqk, 0u, idx_q_out);
-				lw.indexer_k_proj =
-					slice_matrix_rows(*iqk, idx_q_out, cfg_.indexer_head_dim);
-				if (lw.indexer_q_proj.ndims == 0u ||
-				    lw.indexer_k_proj.ndims == 0u) {
-					if (iqk->ndims < 2u ||
-					    iqk->dims[1] != idx_q_out + cfg_.indexer_head_dim)
-						return -EINVAL;
+				if (idx_q_out == 0u || cfg_.indexer_head_dim == 0u ||
+				    idx_q_out > std::numeric_limits<uint32_t>::max())
+					return -EINVAL;
+				const uint32_t parts[2] = {static_cast<uint32_t>(idx_q_out),
+				                           cfg_.indexer_head_dim};
+				std::vector<TensorView> split_views;
+				int split_rc = 0;
+				const SlicePlanStatus st = try_split_tensor_rows(
+					*iqk, cfg_.d_model, idx_q_out + cfg_.indexer_head_dim, 0u,
+					parts, 2u, split_views, split_rc);
+				if (st == SlicePlanStatus::Ready) {
+					lw.indexer_q_proj = split_views[0];
+					lw.indexer_k_proj = split_views[1];
+					lw.has_fused_idx_qk = false;
+				} else if (st == SlicePlanStatus::Unsliceable) {
 					lw.indexer_q_proj = TensorView{};
 					lw.indexer_k_proj = TensorView{};
 					lw.indexer_qk_proj = *iqk;
 					lw.has_fused_idx_qk = true;
+				} else {
+					return (split_rc != 0) ? split_rc : -EINVAL;
 				}
 			} else {
 				const TensorView *iq =
@@ -326,18 +336,24 @@ int CpuRefBackend::load_layer_from_manifest(const ModelStore &store, const Layer
 			const TensorView *qkvz = materialize_view(store, m.linear_attn.qkvz);
 			if (!qkvz)
 				return -EIO;
-			lw.attn_qkv = slice_matrix_rows(*qkvz, 0u, cfg_.ssm_qkv_dim);
-			lw.attn_gate =
-				slice_matrix_rows(*qkvz, cfg_.ssm_qkv_dim, cfg_.ssm_inner_dim);
-			if (lw.attn_qkv.ndims == 0u || lw.attn_gate.ndims == 0u) {
-				if (qkvz->ndims < 2u ||
-				    qkvz->dims[1] != static_cast<uint64_t>(cfg_.ssm_qkv_dim) +
-				                             cfg_.ssm_inner_dim)
-					return -EINVAL;
+			const uint32_t parts[2] = {cfg_.ssm_qkv_dim, cfg_.ssm_inner_dim};
+			std::vector<TensorView> split_views;
+			int split_rc = 0;
+			const SlicePlanStatus st = try_split_tensor_rows(
+				*qkvz, cfg_.d_model,
+				static_cast<uint64_t>(cfg_.ssm_qkv_dim) + cfg_.ssm_inner_dim, 0u,
+				parts, 2u, split_views, split_rc);
+			if (st == SlicePlanStatus::Ready) {
+				lw.attn_qkv = split_views[0];
+				lw.attn_gate = split_views[1];
+				lw.has_fused_qkvz = false;
+			} else if (st == SlicePlanStatus::Unsliceable) {
 				lw.attn_qkv = TensorView{};
 				lw.attn_gate = TensorView{};
 				lw.attn_qkvz = *qkvz;
 				lw.has_fused_qkvz = true;
+			} else {
+				return (split_rc != 0) ? split_rc : -EINVAL;
 			}
 		} else {
 			const TensorView *qkv = materialize_view(store, m.linear_attn.qkv);
@@ -352,17 +368,23 @@ int CpuRefBackend::load_layer_from_manifest(const ModelStore &store, const Layer
 			const TensorView *ba = materialize_view(store, m.linear_attn.ba);
 			if (!ba)
 				return -EIO;
-			lw.ssm_beta = slice_matrix_rows(*ba, 0u, cfg_.ssm_val_heads);
-			lw.ssm_alpha =
-				slice_matrix_rows(*ba, cfg_.ssm_val_heads, cfg_.ssm_val_heads);
-			if (lw.ssm_beta.ndims == 0u || lw.ssm_alpha.ndims == 0u) {
-				if (ba->ndims < 2u ||
-				    ba->dims[1] != 2ull * static_cast<uint64_t>(cfg_.ssm_val_heads))
-					return -EINVAL;
+			const uint32_t parts[2] = {cfg_.ssm_val_heads, cfg_.ssm_val_heads};
+			std::vector<TensorView> split_views;
+			int split_rc = 0;
+			const SlicePlanStatus st = try_split_tensor_rows(
+				*ba, cfg_.d_model, 2ull * static_cast<uint64_t>(cfg_.ssm_val_heads),
+				0u, parts, 2u, split_views, split_rc);
+			if (st == SlicePlanStatus::Ready) {
+				lw.ssm_beta = split_views[0];
+				lw.ssm_alpha = split_views[1];
+				lw.has_fused_ba = false;
+			} else if (st == SlicePlanStatus::Unsliceable) {
 				lw.ssm_beta = TensorView{};
 				lw.ssm_alpha = TensorView{};
 				lw.ssm_ba = *ba;
 				lw.has_fused_ba = true;
+			} else {
+				return (split_rc != 0) ? split_rc : -EINVAL;
 			}
 		} else {
 			const TensorView *alpha = materialize_view(store, m.linear_attn.alpha);

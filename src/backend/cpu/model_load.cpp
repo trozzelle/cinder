@@ -77,20 +77,55 @@ int CpuRefBackend::load_model(const ModelStore &store, const ModelConfig &cfg, u
 		gemma4_ple_tok_embd_ = *pt;
 		gemma4_ple_host_embed_ = *he;
 		const uint32_t n_local = layer_end_ - layer_start_;
-		gemma4_ple_model_proj_layers_.resize(n_local);
-		for (uint32_t i = 0u; i < n_local; i++) {
-			const uint32_t gl = layer_start_ + i;
-			if (mp->ndims == 2u) {
-				gemma4_ple_model_proj_layers_[i] = slice_matrix_rows(
-					*mp, static_cast<uint64_t>(gl) * cfg_.gemma4_ple_dim,
-					cfg_.gemma4_ple_dim);
+		gemma4_ple_model_proj_layers_.clear();
+		gemma4_ple_model_proj_fused_ = TensorView{};
+		gemma4_ple_model_proj_is_fused_ = false;
+		if (mp->ndims == 2u) {
+			const uint64_t total_ple_cols =
+				static_cast<uint64_t>(cfg_.n_layers) * cfg_.gemma4_ple_dim;
+			if (n_local == 0u) {
+				const WeightBundle mp_b = weight_bundle_from_tensor_view(*mp);
+				if (mp->dims[0] != cfg_.d_model || mp->dims[1] != total_ple_cols ||
+				    mp_b.format != mp->format || mp_b.ggml_type != mp->type) {
+					rc = -EINVAL;
+					goto fail;
+				}
+				rc = validate_materialized_weight_bundle(mp_b, cfg_.d_model,
+				                                         total_ple_cols);
+				if (rc != 0)
+					goto fail;
 			} else {
-				gemma4_ple_model_proj_layers_[i] = expert_slice_2d(*mp, gl);
+				std::vector<uint32_t> parts(n_local, cfg_.gemma4_ple_dim);
+				int split_rc = 0;
+				const SlicePlanStatus st = try_split_tensor_rows(
+					*mp, cfg_.d_model, total_ple_cols,
+					static_cast<uint64_t>(layer_start_) * cfg_.gemma4_ple_dim,
+					parts.data(), n_local, gemma4_ple_model_proj_layers_,
+					split_rc);
+				if (st == SlicePlanStatus::Unsliceable) {
+					gemma4_ple_model_proj_fused_ = *mp;
+					gemma4_ple_model_proj_is_fused_ = true;
+				} else if (st != SlicePlanStatus::Ready) {
+					rc = (split_rc != 0) ? split_rc : -EINVAL;
+					goto fail;
+				}
 			}
-			if (gemma4_ple_model_proj_layers_[i].ndims == 0u) {
-				rc = -EINVAL;
+		} else if (mp->ndims == 3u) {
+			rc = validate_weight_expert(mp, cfg_.d_model, cfg_.gemma4_ple_dim,
+			                            cfg_.n_layers);
+			if (rc != 0)
 				goto fail;
+			gemma4_ple_model_proj_layers_.resize(n_local);
+			for (uint32_t i = 0u; i < n_local; i++) {
+				const uint32_t gl = layer_start_ + i;
+				rc = slice_weight_expert_2d(*mp, gl, 0u, 0u,
+				                            gemma4_ple_model_proj_layers_[i]);
+				if (rc != 0)
+					goto fail;
 			}
+		} else {
+			rc = -EINVAL;
+			goto fail;
 		}
 		has_gemma4_ple_ = true;
 	}
@@ -107,11 +142,9 @@ int CpuRefBackend::load_model(const ModelStore &store, const ModelConfig &cfg, u
 					goto fail;
 				}
 				for (uint32_t k = 0u; k < n_extra; k++) {
-					altup_proj_[k] = expert_slice_2d(*p3, k);
-					if (altup_proj_[k].ndims == 0u) {
-						rc = -EINVAL;
+					rc = slice_weight_expert_2d(*p3, k, 0u, 0u, altup_proj_[k]);
+					if (rc != 0)
 						goto fail;
-					}
 				}
 			} else {
 				for (uint32_t k = 0u; k < n_extra; k++) {
@@ -135,11 +168,10 @@ int CpuRefBackend::load_model(const ModelStore &store, const ModelConfig &cfg, u
 					goto fail;
 				}
 				for (uint32_t k = 0u; k < n_extra; k++) {
-					altup_unembd_proj_[k] = expert_slice_2d(*u3, k);
-					if (altup_unembd_proj_[k].ndims == 0u) {
-						rc = -EINVAL;
+					rc = slice_weight_expert_2d(*u3, k, 0u, 0u,
+					                            altup_unembd_proj_[k]);
+					if (rc != 0)
 						goto fail;
-					}
 				}
 			} else {
 				for (uint32_t k = 0u; k < n_extra; k++) {
@@ -322,6 +354,8 @@ void CpuRefBackend::clear_weights()
 	gemma4_ple_tok_embd_ = TensorView{};
 	gemma4_ple_host_embed_ = TensorView{};
 	gemma4_ple_model_proj_layers_.clear();
+	gemma4_ple_model_proj_fused_ = TensorView{};
+	gemma4_ple_model_proj_is_fused_ = false;
 	gemma4_ple_proj_norm_w_.clear();
 	gemma4_ple_cur_.clear();
 	has_altup_ = false;
@@ -392,7 +426,10 @@ const TensorView *CpuRefBackend::materialize_view(const ModelStore &store,
 			return false;
 		if (b.format != tv->bundle.format || b.ggml_type != tv->bundle.ggml_type ||
 		    b.n_planes != tv->bundle.n_planes || b.bits != tv->bundle.bits ||
-		    b.group_size != tv->bundle.group_size || b.n_planes == 0u)
+		    b.group_size != tv->bundle.group_size ||
+		    b.format_flags != tv->bundle.format_flags ||
+		    b.format_meta[0] != tv->bundle.format_meta[0] ||
+		    b.format_meta[1] != tv->bundle.format_meta[1] || b.n_planes == 0u)
 			return false;
 		for (uint32_t p = 0u; p < b.n_planes; p++) {
 			const WeightPlane &a = b.planes[p];
@@ -593,16 +630,23 @@ int CpuRefBackend::load_moe_from_manifest(const ModelStore &store, const MoeWeig
 			const TensorView *sgu = materialize_view(store, m.shared_gate_up);
 			if (!sgu)
 				return -EIO;
-			lw.ffn_gate_shexp = slice_matrix_rows(*sgu, 0u, m.d_ff_shared);
-			lw.ffn_up_shexp = slice_matrix_rows(*sgu, m.d_ff_shared, m.d_ff_shared);
-			if (lw.ffn_gate_shexp.ndims == 0u || lw.ffn_up_shexp.ndims == 0u) {
-				if (sgu->ndims < 2u ||
-				    sgu->dims[1] != 2ull * static_cast<uint64_t>(m.d_ff_shared))
-					return -EINVAL;
+			const uint32_t parts[2] = {m.d_ff_shared, m.d_ff_shared};
+			std::vector<TensorView> split_views;
+			int split_rc = 0;
+			const SlicePlanStatus st = try_split_tensor_rows(
+				*sgu, cfg_.d_model, 2ull * static_cast<uint64_t>(m.d_ff_shared), 0u,
+				parts, 2u, split_views, split_rc);
+			if (st == SlicePlanStatus::Ready) {
+				lw.ffn_gate_shexp = split_views[0];
+				lw.ffn_up_shexp = split_views[1];
+				lw.has_fused_shexp_gu = false;
+			} else if (st == SlicePlanStatus::Unsliceable) {
 				lw.ffn_gate_shexp = TensorView{};
 				lw.ffn_up_shexp = TensorView{};
 				lw.ffn_gate_up_shexp = *sgu;
 				lw.has_fused_shexp_gu = true;
+			} else {
+				return (split_rc != 0) ? split_rc : -EINVAL;
 			}
 		} else {
 			const TensorView *sg = materialize_view(store, m.shared_gate);

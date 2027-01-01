@@ -661,6 +661,8 @@ private:
 	TensorView gemma4_ple_tok_embd_;
 	TensorView gemma4_ple_host_embed_;
 	std::vector<TensorView> gemma4_ple_model_proj_layers_;
+	TensorView gemma4_ple_model_proj_fused_;
+	bool gemma4_ple_model_proj_is_fused_ = false;
 	std::vector<float> gemma4_ple_proj_norm_w_;
 	std::vector<float> gemma4_ple_cur_; /* [n_tokens, layers_.size(), gemma4_ple_dim] */
 
