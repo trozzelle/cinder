@@ -131,6 +131,88 @@ int load_f32_2d(const ModelStore &store, const std::string &name, size_t expecte
 	return materialize_f32_rows(store, *tv, expected_rows, expected_cols, out, err);
 }
 
+int load_expert_vec_f32(const ModelStore &store, const TensorView &tv, uint32_t expert_id,
+                        uint32_t n_elems, std::vector<std::vector<uint8_t>> &plane_scratch,
+                        std::vector<float> &out, std::string *err)
+{
+	out.clear();
+	if (n_elems == 0u)
+		return 0;
+	if (tv.ndims == 2u) {
+		if (tv.dims[0] != static_cast<uint64_t>(n_elems) ||
+		    static_cast<uint64_t>(expert_id) >= tv.dims[1]) {
+			set_err(err, "2D expert vec '" + tv.name + "' shape or expert_id mismatch");
+			return -EINVAL;
+		}
+	} else if (tv.ndims == 1u) {
+		const bool single_expert_vec =
+			(expert_id == 0u && tv.dims[0] == static_cast<uint64_t>(n_elems));
+		const bool per_expert_scalar =
+			(n_elems == 1u && static_cast<uint64_t>(expert_id) < tv.dims[0]);
+		if (!single_expert_vec && !per_expert_scalar) {
+			set_err(err,
+			        "1D expert vec '" + tv.name + "' length or expert_id mismatch");
+			return -EINVAL;
+		}
+	} else {
+		set_err(err, "expert vec '" + tv.name + "' must be 1D or 2D");
+		return -EINVAL;
+	}
+
+	WeightBundle bundle{};
+	std::string lerr;
+	const int rc = store.materialize_bundle(tv, plane_scratch, bundle, &lerr);
+	if (rc != 0) {
+		set_err(err, "materialize expert vec '" + tv.name + "' failed: " + lerr);
+		return (rc < 0) ? rc : -EIO;
+	}
+	if (!weight_format_supports_1d_materialize(bundle.format) || bundle.n_planes != 1u ||
+	    bundle.format_flags != 0u || bundle.planes[0].layout != PlaneLayout::RowMajor ||
+	    !bundle.planes[0].data) {
+		set_err(err, "unsupported bundle format or extra planes for expert vec '" +
+		                     tv.name + "'");
+		return -ENOTSUP;
+	}
+	if (bundle.ggml_type != GgmlType::F32 && bundle.ggml_type != GgmlType::F16 &&
+	    bundle.ggml_type != GgmlType::BF16) {
+		set_err(err, "unsupported dtype for 1D expert vec '" + tv.name + "'");
+		return -ENOTSUP;
+	}
+
+	const uint64_t row_bytes = ggml_row_nbytes(bundle.ggml_type, n_elems);
+	uint64_t byte_off = 0u, byte_end = 0u;
+	if (row_bytes == 0u ||
+	    __builtin_mul_overflow(static_cast<uint64_t>(expert_id), row_bytes, &byte_off) ||
+	    __builtin_add_overflow(byte_off, row_bytes, &byte_end) ||
+	    byte_end > static_cast<uint64_t>(bundle.planes[0].nbytes)) {
+		set_err(err, "expert vec '" + tv.name + "' index or byte range out of bounds");
+		return -EINVAL;
+	}
+
+	out.resize(n_elems);
+	const uint8_t *row = bundle.planes[0].data + static_cast<size_t>(byte_off);
+	if (bundle.ggml_type == GgmlType::F32) {
+		std::memcpy(out.data(), row, static_cast<size_t>(row_bytes));
+	} else {
+		dequantize_row(bundle.ggml_type, row, n_elems, out.data());
+	}
+	for (float v : out) {
+		if (!std::isfinite(v)) {
+			set_err(err, "expert vec '" + tv.name + "' contains non-finite values");
+			out.clear();
+			return -EINVAL;
+		}
+	}
+	return 0;
+}
+
+int load_expert_vec_f32(const ModelStore &store, const TensorView &tv, uint32_t expert_id,
+                        uint32_t n_elems, std::vector<float> &out, std::string *err)
+{
+	std::vector<std::vector<uint8_t>> scratch;
+	return load_expert_vec_f32(store, tv, expert_id, n_elems, scratch, out, err);
+}
+
 const SafetensorsRawTensor *
 find_safetensor_alias(const std::unordered_map<std::string, SafetensorsRawTensor> &raw,
                       const std::string &stem)

@@ -1155,8 +1155,6 @@ int AwqGptqSafetensorsStore::build_canonical_recipes(std::string *err)
 		}
 	}
 
-	hf_reconcile_model_config([&](const std::string &name) { return find_tensor(name); }, cfg);
-
 	return 0;
 }
 

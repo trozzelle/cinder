@@ -328,6 +328,10 @@ const MetalWeight *MetalBackend::find_loaded_base_weight(LoraSlotKey key) const
 		return (lw.has_ffn_gate_up && lw.ffn_gate_up.valid()) ? &lw.ffn_gate_up : nullptr;
 	case LoraTarget::SsmOut:
 		return lw.ssm_out.valid() ? &lw.ssm_out : nullptr;
+	case LoraTarget::AttnQkvz:
+	case LoraTarget::SsmBa:
+	case LoraTarget::SsmBeta:
+	case LoraTarget::SsmAlpha:
 	case LoraTarget::AttnKvB:
 	case LoraTarget::LmHead:
 	case LoraTarget::Unknown:

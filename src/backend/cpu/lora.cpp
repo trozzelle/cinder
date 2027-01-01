@@ -188,6 +188,10 @@ const TensorView *CpuRefBackend::find_loaded_base_weight(LoraSlotKey key) const
 		return lw.ffn_gate_up.ndims >= 2u ? &lw.ffn_gate_up : nullptr;
 	case LoraTarget::SsmOut:
 		return lw.ssm_out.ndims >= 2u ? &lw.ssm_out : nullptr;
+	case LoraTarget::AttnQkvz:
+	case LoraTarget::SsmBa:
+	case LoraTarget::SsmBeta:
+	case LoraTarget::SsmAlpha:
 	case LoraTarget::AttnKvB:
 	case LoraTarget::LmHead:
 	case LoraTarget::Unknown:

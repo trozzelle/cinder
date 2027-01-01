@@ -816,9 +816,6 @@ int Fp4SafetensorsStore::build_canonical_recipes(std::string *err)
 	if (stack_rc != 0)
 		return stack_rc;
 
-	hf_reconcile_model_config([this](const std::string &name) { return find_tensor(name); },
-	                          cfg);
-
 	return 0;
 }
 

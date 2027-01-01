@@ -1045,9 +1045,6 @@ int sf_materialize_stacked_expert_bundle(const WeightBundle &stacked_bundle, siz
 SafetensorsRecipeStore::~SafetensorsRecipeStore()
 {
 	archive_.close();
-	recipes_.clear();
-	recipe_index_.clear();
-	has_vision_ = false;
 }
 
 void SafetensorsRecipeStore::close()
@@ -1070,6 +1067,8 @@ int SafetensorsRecipeStore::open(const std::string &path, std::string *err)
 		close();
 		return rc;
 	}
+	hf_reconcile_model_config([this](const std::string &name) { return find_tensor(name); },
+	                          archive_.mutable_config());
 	/* Re-validate and re-flatten PLE metadata against the reconciled cfg.ple_layers. */
 	rc = sf_extract_ple_metadata(archive_, archive_.mutable_config(), err);
 	if (rc != 0) {
