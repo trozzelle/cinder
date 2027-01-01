@@ -9,7 +9,6 @@
 #include "cli/cinder_daemon_check.h"
 #include "cli/cinder_models.h"
 #include "cli/cinder_paths.h"
-#include "cli/cinder_service.h"
 #include "base/json.h"
 
 #include <algorithm>

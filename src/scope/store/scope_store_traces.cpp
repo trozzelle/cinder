@@ -1,8 +1,7 @@
 /*
  * Cinder Scope: scope/store/scope_store_traces.cpp
  *
- * Trace persistence, binary MoE routing slabs, trace queries/deletion,
- * and recent lens decode-tps timings.
+ * Trace persistence, binary MoE routing slabs, and trace queries/deletion.
  */
 #include "scope/store/scope_store.h"
 
