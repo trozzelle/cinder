@@ -16,6 +16,7 @@
 #include "cli/cinder_paths.h"
 #include "cli/cinder_router_config.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -200,34 +201,40 @@ int CinderRouterServer::start(std::string *err)
 		if (int lrc = log::init(log::resolve_log_config(cli_ov, cfg_.log), err); lrc != 0)
 			return lrc;
 	}
+	const log::LogRuntimeState rlog = log::runtime_state();
+	if (!cfg_.log.level.has_value())
+		cfg_.log.level = rlog.configured_level;
+	if (!cfg_.log.log_prompts.has_value())
+		cfg_.log.log_prompts = rlog.log_prompts;
+	if (!cfg_.log.full_logging.has_value())
+		cfg_.log.full_logging = rlog.full_logging;
 
 	ChildProcessOps ops;
 	if (injected_child_ops_.has_value()) {
 		ops = *injected_child_ops_;
 		runtime_dir_ = opts_.runtime_dir;
 	} else {
-		runtime_dir_ = opts_.runtime_dir;
-		if (runtime_dir_.empty()) {
-			const char *tmp = std::getenv("TMPDIR");
-			std::string base =
-				(tmp && tmp[0] != '\0') ? std::string(tmp) : std::string("/tmp");
-			while (base.size() > 1u && base.back() == '/')
-				base.pop_back();
-			std::string tmpl = base + "/cinder-router-XXXXXX";
+		if (!opts_.runtime_dir.empty()) {
+			runtime_dir_ = opts_.runtime_dir;
+			owns_runtime_dir_ = false;
+			(void)::mkdir(runtime_dir_.c_str(), 0700);
+		} else {
+			std::string tmpl = "/tmp/cinder-router-XXXXXX";
 			std::vector<char> buf(tmpl.begin(), tmpl.end());
 			buf.push_back('\0');
-			char *dir = ::mkdtemp(buf.data());
-			if (!dir) {
-				set_err(err,
-				        "mkdtemp failed: " + std::string(std::strerror(errno)));
+			char *created = ::mkdtemp(buf.data());
+			if (!created) {
+				set_err(err, "failed to create router runtime dir: " +
+				                     std::string(std::strerror(errno)));
 				return -errno;
 			}
-			runtime_dir_ = dir;
+			(void)::chmod(created, 0700);
+			runtime_dir_ = created;
 			owns_runtime_dir_ = true;
-		} else {
-			(void)::mkdir(runtime_dir_.c_str(), 0700);
 		}
 		PosixChildOptions popts;
+		popts.stop_grace_ms =
+			std::max<uint32_t>(1000u, saturate_sec_to_ms(cfg_.shutdown_timeout_sec));
 		popts.calibration_path = cfg_.calibration_path;
 		popts.no_calibration = cfg_.no_calibration;
 		popts.log = cfg_.log;
