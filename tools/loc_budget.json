@@ -29,8 +29,6 @@
     "src/backend/hip/hip_runtime.cpp": 1043,
     "src/backend/hip/quant/hip_quant_exl3.cpp": 985,
     "src/backend/hip/quant/hip_quant_fitq.cpp": 1184,
-    "src/backend/hip/quant/hip_quant_ops.cpp": 2767,
-    "src/backend/hip/sidecar_hip.cpp": 2218,
     "src/backend/metal/quant/metal_quant_awq_gptq.mm": 919,
     "src/backend/metal/quant/metal_quant_exl3.mm": 1147,
     "src/backend/metal/quant/metal_quant_fitq.mm": 1423,
