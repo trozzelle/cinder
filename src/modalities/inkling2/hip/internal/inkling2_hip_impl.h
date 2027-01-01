@@ -461,6 +461,8 @@ private:
 	int ensure_steer_buf(size_t bytes);
 	int ensure_scratch(uint32_t n_tokens);
 	int ensure_logits(size_t bytes);
+	int copy_logits_d2h(uint32_t n_rows, uint32_t vocab, uint32_t stride, float *logits_out,
+	                    std::vector<float> &staged);
 	/* ------------------------------------------------------------------ */
 	/* Shared-slab wire conversion helpers                                */
 	/* ------------------------------------------------------------------ */

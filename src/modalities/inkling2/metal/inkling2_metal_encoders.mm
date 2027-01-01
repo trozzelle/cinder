@@ -12,11 +12,31 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 
 namespace cinder
 {
 namespace inkling2_metal_detail
 {
+
+namespace
+{
+
+void copy_cropped_logits(const float *src, float *dst, uint32_t n_rows, uint32_t vocab,
+                         uint32_t stride)
+{
+	if (stride == vocab) {
+		std::memcpy(dst, src, f32_bytes(static_cast<size_t>(n_rows) * vocab));
+		return;
+	}
+	const size_t row_bytes = f32_bytes(vocab);
+	for (uint32_t row = 0u; row < n_rows; row++) {
+		std::memcpy(dst + static_cast<size_t>(row) * vocab,
+		            src + static_cast<size_t>(row) * stride, row_bytes);
+	}
+}
+
+} /* namespace */
 
 int Inkling2MetalBackend::embed_tokens(const int32_t *token_ids, uint32_t n_tokens)
 {
@@ -84,8 +104,12 @@ int Inkling2MetalBackend::final_norm_and_lm_head(uint32_t n_tokens, bool last_to
 		return -EINVAL;
 	const uint32_t first = last_token_only ? n_tokens - 1u : 0u;
 	const uint32_t n_out = last_token_only ? 1u : n_tokens;
-	const uint32_t vocab = cfg_.vocab_size; /* unpadded rows only */
-	const size_t logits_bytes = f32_bytes(static_cast<size_t>(n_out) * vocab);
+	const uint32_t vocab = cfg_.vocab_size;
+	const uint32_t stride = lm_head_.R;
+	if (vocab == 0u || stride < vocab ||
+	    static_cast<uint64_t>(n_out) * stride > std::numeric_limits<uint32_t>::max())
+		return -EINVAL;
+	const size_t logits_bytes = f32_bytes(static_cast<size_t>(n_out) * stride);
 	int rc = ensure_logits(logits_bytes);
 	if (rc != 0)
 		return rc;
@@ -102,7 +126,7 @@ int Inkling2MetalBackend::final_norm_and_lm_head(uint32_t n_tokens, bool last_to
 		const float cap = cfg_.inkling2.final_logit_softcap;
 		if (cap > 0.0f) {
 			Ink2SoftcapParams sp{};
-			sp.count = n_out * vocab;
+			sp.count = n_out * stride;
 			sp.cap = cap;
 			[enc setComputePipelineState:pso_softcap_];
 			[enc setBuffer:logits_buf_ offset:0 atIndex:0];
@@ -116,8 +140,10 @@ int Inkling2MetalBackend::final_norm_and_lm_head(uint32_t n_tokens, bool last_to
 			return rc;
 		}
 		rc = commit_and_wait(cb);
-		if (rc == 0)
-			std::memcpy(logits_out, [logits_buf_ contents], logits_bytes);
+		if (rc == 0) {
+			copy_cropped_logits(static_cast<const float *>([logits_buf_ contents]),
+			                    logits_out, n_out, vocab, stride);
+		}
 	}
 	return rc;
 }
@@ -176,14 +202,18 @@ int Inkling2MetalBackend::project_hidden_to_logits(const float *d_model_rows, ui
 		return -EINVAL;
 	const uint32_t d = cfg_.d_model;
 	const uint32_t vocab = cfg_.vocab_size;
+	const uint32_t stride = lm_head_.R;
 	const uint32_t chunk_cap = std::min<uint32_t>(n_rows, 64u);
+	if (d == 0u || vocab == 0u || stride < vocab ||
+	    static_cast<uint64_t>(chunk_cap) * stride > std::numeric_limits<uint32_t>::max())
+		return -EINVAL;
 	const float cap = cfg_.inkling2.final_logit_softcap;
 	int rc = 0;
 	@autoreleasepool {
 		id<MTLBuffer> in_buf = alloc_buf(f32_bytes(static_cast<size_t>(chunk_cap) * d));
 		id<MTLBuffer> norm_buf = alloc_buf(f32_bytes(static_cast<size_t>(chunk_cap) * d));
 		id<MTLBuffer> out_buf =
-			alloc_buf(f32_bytes(static_cast<size_t>(chunk_cap) * vocab));
+			alloc_buf(f32_bytes(static_cast<size_t>(chunk_cap) * stride));
 		if (in_buf == nil || norm_buf == nil || out_buf == nil) {
 			release_buf(in_buf);
 			release_buf(norm_buf);
@@ -207,7 +237,7 @@ int Inkling2MetalBackend::project_hidden_to_logits(const float *d_model_rows, ui
 			mm(enc, at(norm_buf), m, lm_head_, out_buf);
 			if (cap > 0.0f) {
 				Ink2SoftcapParams sp{};
-				sp.count = m * vocab;
+				sp.count = m * stride;
 				sp.cap = cap;
 				[enc setComputePipelineState:pso_softcap_];
 				[enc setBuffer:out_buf offset:0 atIndex:0];
@@ -222,9 +252,9 @@ int Inkling2MetalBackend::project_hidden_to_logits(const float *d_model_rows, ui
 			}
 			rc = commit_and_wait(cb);
 			if (rc == 0) {
-				std::memcpy(logits_out + static_cast<size_t>(row0) * vocab,
-				            [out_buf contents],
-				            f32_bytes(static_cast<size_t>(m) * vocab));
+				copy_cropped_logits(static_cast<const float *>([out_buf contents]),
+				                    logits_out + static_cast<size_t>(row0) * vocab,
+				                    m, vocab, stride);
 			}
 		}
 		release_buf(in_buf);

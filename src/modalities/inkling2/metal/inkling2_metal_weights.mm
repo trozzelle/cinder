@@ -136,8 +136,8 @@ int Inkling2MetalBackend::upload_vector(const std::vector<float> &v, id<MTLBuffe
 	return out != nil ? 0 : -ENOMEM;
 }
 
-/* Matrix [K = dims[0], dims[1] rows]; `rows` (when non-zero) limits the rows computed. */
-int Inkling2MetalBackend::upload_matrix(const TensorView &tv, MetalWeight &out, uint32_t rows)
+/* Matrix [K = dims[0], dims[1] rows]. */
+int Inkling2MetalBackend::upload_matrix(const TensorView &tv, MetalWeight &out)
 {
 	release_rt_weight(rt_, out);
 	if (tv.ndims < 2u || tv.dims[0] == 0u || tv.dims[1] == 0u ||
@@ -161,7 +161,7 @@ int Inkling2MetalBackend::upload_matrix(const TensorView &tv, MetalWeight &out, 
 	out.format_meta[0] = wb.format_meta[0];
 	out.format_meta[1] = wb.format_meta[1];
 	out.K = static_cast<uint32_t>(tv.dims[0]);
-	out.R = rows != 0u ? rows : static_cast<uint32_t>(tv.dims[1]);
+	out.R = static_cast<uint32_t>(tv.dims[1]);
 
 	for (uint32_t p = 0u; p < wb.n_planes; p++) {
 		const WeightPlane &pl = wb.planes[p];
@@ -351,9 +351,9 @@ int Inkling2MetalBackend::upload_weights(const Inkling2Weights &w)
 		rc = upload_vector(w.output_norm, output_norm_w_);
 		if (rc == 0)
 			rc = upload_vector(w.output_res_query, output_res_query_);
-		/* Only the unpadded vocabulary rows are computed. */
+		/* Keep physical lm_head_.R (vocab_padded); callers crop each row to cfg_.vocab_size. */
 		if (rc == 0)
-			rc = upload_matrix(w.lm_head, lm_head_, cfg_.vocab_size);
+			rc = upload_matrix(w.lm_head, lm_head_);
 	}
 	if (rc == 0 && !experts_only_) {
 		const std::vector<float> ones(cfg_.d_model, 1.0f);

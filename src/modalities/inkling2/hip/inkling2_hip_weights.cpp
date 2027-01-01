@@ -348,6 +348,16 @@ int Inkling2HipBackend::upload_layer(const Inkling2LayerWeights &src, HipInkLaye
 
 int Inkling2HipBackend::upload_model(const Inkling2Weights &w)
 {
+	if (exp_start_ < exp_end_) {
+		/* Gate SiTU expert support before any prepare_format() or H2D upload. */
+		for (uint32_t l = layer_start_; l < layer_end_; l++) {
+			const HipQuantOps *ops =
+				quant_registry_.find(w.layers[l].gate_up_exps.format);
+			if (!ops || !ops->launch_moe_gate_up_situ)
+				return -ENOTSUP;
+		}
+	}
+
 	int rc = 0;
 	if (has_embed_) {
 		rc = upload_matrix(w.token_embd, token_embd_);
@@ -360,9 +370,6 @@ int Inkling2HipBackend::upload_model(const Inkling2Weights &w)
 			rc = upload_vec(w.output_norm, output_norm_);
 		if (rc == 0)
 			rc = upload_vec(w.output_res_query, output_res_query_);
-		if (rc == 0)
-			lm_head_.R =
-				cfg_.vocab_size; /* the padded vocabulary rows never produce logits */
 	}
 	if (rc != 0)
 		return rc;

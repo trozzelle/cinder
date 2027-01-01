@@ -1503,12 +1503,12 @@ void test_decode_launches()
 	 */
 	CHECK_EQ(all.size(), 330u);
 
-	/* The padded vocabulary rows are never computed: lm_head covers the 40 real rows. */
+	/* Padded lm_head keeps physical row stride kVocabPad on device and crops to kVocab on host. */
 	const auto lm = by_name(all, "matmul_q8_0");
 	CHECK(!lm.empty());
-	CHECK_EQ(lm.back()->g[0], (kVocab + 3u) / 4u);
-	CHECK_EQ(lm.back()->a[5], kD);     /* K */
-	CHECK_EQ(lm.back()->a[6], kVocab); /* R */
+	CHECK_EQ(lm.back()->g[0], (kVocabPad + 3u) / 4u);
+	CHECK_EQ(lm.back()->a[5], kD);        /* K */
+	CHECK_EQ(lm.back()->a[6], kVocabPad); /* R */
 
 	/* Per-visit attention arguments: window / relative extent follow the layer kind, the cache arguments the paged geometry. */
 	const auto layers = visit_layers();
@@ -2237,7 +2237,7 @@ void test_prefill_and_batched_launches()
 	std::vector<float> logits(2u * kVocab, 0.0f);
 	CHECK(be->final_norm_and_lm_head(2u, false, logits.data()) == 0);
 	all = launches();
-	CHECK_EQ(by_name(all, "ink2_softcap").back()->a[1], 2u * kVocab);
+	CHECK_EQ(by_name(all, "ink2_softcap").back()->a[1], 2u * kVocabPad);
 
 	/* reset_slot clears the convolution history of that slot and returns its pool blocks (slot 0 keeps its own). */
 	CHECK_EQ(be->kv_pool_stats().used_blocks, 2u); /* one block per slot: slot 0 up to position 13, slot 1 up to 2 */
@@ -3707,7 +3707,7 @@ void test_expert_split_batched()
 	std::vector<float> logits(n * kVocab, 0.0f);
 	const int          mark = st()->launch_log_count;
 	CHECK(prim.final_norm_and_lm_head(n, false, logits.data()) == 0);
-	CHECK_EQ(by_name(launches(mark), "ink2_softcap").back()->a[1], n * kVocab);
+	CHECK_EQ(by_name(launches(mark), "ink2_softcap").back()->a[1], n * kVocabPad);
 	p.primary.reset();
 	p.worker.reset();
 	CHECK_EQ(st()->active_allocs, 0);
