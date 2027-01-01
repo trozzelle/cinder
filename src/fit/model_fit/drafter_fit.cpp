@@ -22,6 +22,9 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include "core/audio_vlm_config.h"
+#include "core/kv_types.h"
+#include "core/vision_config.h"
 
 namespace cinder
 {
@@ -235,9 +238,9 @@ int describe_spec_drafter(EngineOptions &o, const ModelStore *store, const Model
 			draft_cfg.uses_mla()
 				? static_cast<uint32_t>(mla_compressed_kv_row_elems(draft_cfg.mla))
 				: draft_cfg.head_dim;
-		const bool quant_ok =
-			kv_type_valid_for_head_dim(o.kv_type_k, row_elems) &&
-			(draft_cfg.uses_mla() || kv_type_valid_for_head_dim(o.kv_type_v, row_elems));
+		const bool quant_ok = kv_type_valid_for_head_dim(o.kv_type_k, row_elems) &&
+		                      (draft_cfg.uses_mla() ||
+		                       kv_type_valid_for_head_dim(o.kv_type_v, row_elems));
 		const KvCacheType draft_kv_k = quant_ok ? o.kv_type_k : KvCacheType::F16;
 		const KvCacheType draft_kv_v = quant_ok ? o.kv_type_v : KvCacheType::F16;
 		ModelFootprint dfp;
@@ -254,8 +257,7 @@ int describe_spec_drafter(EngineOptions &o, const ModelStore *store, const Model
 		                           ? std::min(o.context_len, draft_cfg.max_seq_len)
 		                           : o.context_len)
 				: (draft_cfg.max_seq_len > 0u
-		                           ? std::min(draft_cfg.max_seq_len,
-		                                      kDefaultAutoContextCap)
+		                           ? std::min(draft_cfg.max_seq_len, kDefaultAutoContextCap)
 		                           : 4096u);
 		const uint32_t draft_swa_chunk =
 			std::max<uint32_t>(draft_opts.prefill_chunk, o.draft_tokens + 1u);
@@ -319,7 +321,8 @@ int inspect_standalone_spec_drafter_fit(const EngineOptions &opts,
 		                                target_cfg, err);
 		    rc != 0)
 			return rc;
-		return fit_detail::describe_spec_drafter(o, target_store.get(), target_cfg, req, err);
+		return fit_detail::describe_spec_drafter(o, target_store.get(), target_cfg, req,
+		                                         err);
 	}
 	return 0;
 }
@@ -386,7 +389,7 @@ int build_engine_fit_request(const EngineOptions &opts, const ModelStore &store,
 }
 
 uint64_t estimate_dflash2_drafter_bytes(const DFlash2Config &d2_cfg, const ModelConfig &target_cfg,
-                                         const EngineOptions &opts, const std::string &dflash2_dir)
+                                        const EngineOptions &opts, const std::string &dflash2_dir)
 {
 	return estimate_dflash2_drafter_memory_bytes(
 		d2_cfg, target_cfg, dflash2_dir, opts.prefill_chunk, spec_max_verify_rows(opts));

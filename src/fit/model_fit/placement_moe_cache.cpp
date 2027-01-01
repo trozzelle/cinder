@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <sstream>
 #include <string>
+#include "core/engine_options.h"
 
 namespace cinder
 {
@@ -539,9 +540,8 @@ bool try_layer_split_cached(const ModelFootprint &fp, const HardwareProfile &hw,
 		                                 fp.n_experts, per_slot_2, s2, kv_cap_second))
 			continue;
 
-		const bool same_dev =
-			(first_gpu == second_gpu &&
-		         (first_gpu == GpuChoice::Metal || first_gpu == GpuChoice::Hip));
+		const bool same_dev = (first_gpu == second_gpu && (first_gpu == GpuChoice::Metal ||
+		                                                   first_gpu == GpuChoice::Hip));
 		uint32_t s_uniform = std::min(s1, s2);
 		if (same_dev && (per_slot_1 + per_slot_2) > 0u) {
 			const uint32_t min_ctx =

@@ -16,6 +16,9 @@
 #include <cstdint>
 #include <sstream>
 #include <string>
+#include "core/engine_options.h"
+#include "core/kv_types.h"
+#include "core/vision_config.h"
 
 namespace cinder
 {
@@ -26,12 +29,12 @@ FitPlan plan_model_fit_text(const ModelFootprint &fp, const HardwareProfile &hw,
                             const FitRequest &req, uint64_t audio_vlm_auto_bytes = 0u,
                             bool auto_reduced_kv_pool = false)
 {
-	const uint64_t metal_budget =
-		fit_resolve_metal_budget_bytes(req.metal_vram_budget_gb, hw.metal_working_set_bytes);
-	const uint64_t hip_budget =
-		hw.hip_available ? fit_resolve_hip_usable_bytes(req.hip_vram_budget_gb,
-	                                                        hw.hip_vram_total_bytes)
-	                         : 0u;
+	const uint64_t metal_budget = fit_resolve_metal_budget_bytes(req.metal_vram_budget_gb,
+	                                                             hw.metal_working_set_bytes);
+	const uint64_t hip_budget = hw.hip_available
+	                                    ? fit_resolve_hip_usable_bytes(req.hip_vram_budget_gb,
+	                                                                   hw.hip_vram_total_bytes)
+	                                    : 0u;
 	const uint64_t avail_metal = fit_detail::sat_sub(metal_budget, req.metal_locked_bytes);
 	const uint64_t avail_hip = fit_detail::sat_sub(hip_budget, req.hip_locked_bytes);
 	const uint64_t avail_hip_single = fit_detail::sat_sub(avail_hip, audio_vlm_auto_bytes);
@@ -70,11 +73,9 @@ FitPlan plan_model_fit_text(const ModelFootprint &fp, const HardwareProfile &hw,
 				                                               plan);
 				return plan;
 			}
-			if (cache_ok &&
-			    fit_detail::try_single_device_cached(fp, hw, req,
-			                                         FitExecMode::SingleMetal,
-			                                         avail_metal, metal_budget,
-			                                         hip_budget, plan)) {
+			if (cache_ok && fit_detail::try_single_device_cached(
+						fp, hw, req, FitExecMode::SingleMetal, avail_metal,
+						metal_budget, hip_budget, plan)) {
 				plan.reason = fit_detail::build_success_reason(req.policy, true, fp,
 				                                               plan);
 				return plan;
@@ -100,11 +101,9 @@ FitPlan plan_model_fit_text(const ModelFootprint &fp, const HardwareProfile &hw,
 				                                               plan);
 				return plan;
 			}
-			if (cache_ok &&
-			    fit_detail::try_single_device_cached(fp, hw, req,
-			                                         FitExecMode::SingleHip,
-			                                         avail_hip, metal_budget,
-			                                         hip_budget, plan)) {
+			if (cache_ok && fit_detail::try_single_device_cached(
+						fp, hw, req, FitExecMode::SingleHip, avail_hip,
+						metal_budget, hip_budget, plan)) {
 				plan.reason = fit_detail::build_success_reason(req.policy, true, fp,
 				                                               plan);
 				return plan;
@@ -159,8 +158,6 @@ FitPlan plan_model_fit_text(const ModelFootprint &fp, const HardwareProfile &hw,
 			const GpuChoice sg = req.has_second_gpu ? req.second_gpu : GpuChoice::Hip;
 			if ((fg == GpuChoice::Hip || sg == GpuChoice::Hip) && !hw.hip_available)
 				return fail("explicit expert-split: R9700 / macrdnad unavailable");
-			if (!fp.is_moe || fp.routed_expert_bytes == 0u)
-				return fail("explicit expert-split: model is not MoE");
 			if (!want_cached_first &&
 			    fit_detail::try_expert_split(fp, hw, req, dev_avail(fg), dev_avail(sg),
 			                                 fg, sg, metal_budget, hip_budget, plan) &&
@@ -171,8 +168,8 @@ FitPlan plan_model_fit_text(const ModelFootprint &fp, const HardwareProfile &hw,
 			}
 			if (cache_ok &&
 			    fit_detail::try_expert_split_cached(fp, hw, req, dev_avail(fg),
-			                                        dev_avail(sg), fg, sg,
-			                                        metal_budget, hip_budget, plan) &&
+			                                        dev_avail(sg), fg, sg, metal_budget,
+			                                        hip_budget, plan) &&
 			    same_device_fits(plan)) {
 				plan.reason = fit_detail::build_success_reason(req.policy, true, fp,
 				                                               plan);
@@ -196,8 +193,8 @@ FitPlan plan_model_fit_text(const ModelFootprint &fp, const HardwareProfile &hw,
 			}
 			if (cache_ok &&
 			    fit_detail::try_layer_split_cached(fp, hw, req, dev_avail(fg),
-			                                       dev_avail(sg), fg, sg,
-			                                       metal_budget, hip_budget, plan) &&
+			                                       dev_avail(sg), fg, sg, metal_budget,
+			                                       hip_budget, plan) &&
 			    same_device_fits(plan)) {
 				plan.reason = fit_detail::build_success_reason(req.policy, true, fp,
 				                                               plan);
@@ -258,11 +255,10 @@ FitPlan plan_model_fit_text(const ModelFootprint &fp, const HardwareProfile &hw,
 			FitPlan p;
 			const bool ok_spec =
 				(!want_cached_first &&
-			         fit_detail::try_single_device(fp, hw, req, mode_for(fg),
-			                                       dev_avail(fg), metal_budget,
-			                                       hip_budget, p,
-			                                       req.spec_draft_fixed_bytes,
-			                                       req.spec_draft_kv_bytes_per_token)) ||
+			         fit_detail::try_single_device(
+					 fp, hw, req, mode_for(fg), dev_avail(fg), metal_budget,
+					 hip_budget, p, req.spec_draft_fixed_bytes,
+					 req.spec_draft_kv_bytes_per_token)) ||
 				(cache_ok &&
 			         fit_detail::try_single_device_cached(
 					 fp, hw, req, mode_for(fg), dev_avail(fg), metal_budget,
@@ -287,10 +283,9 @@ FitPlan plan_model_fit_text(const ModelFootprint &fp, const HardwareProfile &hw,
 			         fit_detail::try_single_device(fp, hw, req, mode_for(fg),
 			                                       dev_avail(fg), metal_budget,
 			                                       hip_budget, p)) ||
-				(cache_ok &&
-			         fit_detail::try_single_device_cached(fp, hw, req, mode_for(fg),
-			                                              dev_avail(fg), metal_budget,
-			                                              hip_budget, p));
+				(cache_ok && fit_detail::try_single_device_cached(
+						     fp, hw, req, mode_for(fg), dev_avail(fg),
+						     metal_budget, hip_budget, p));
 			if (!ok_target)
 				return fail(
 					std::string("explicit speculative: target does not fit ") +
@@ -310,15 +305,14 @@ FitPlan plan_model_fit_text(const ModelFootprint &fp, const HardwareProfile &hw,
 				FitRequest shared = req;
 				shared.requested_context_len = draft_ctx;
 				const bool ok_shared =
-					p.moe_cache_enabled
-						? fit_detail::try_single_device_cached(
-							  fp, hw, shared, mode_for(fg),
-							  dev_avail(fg), metal_budget, hip_budget,
-							  p)
-						: fit_detail::try_single_device(
-							  fp, hw, shared, mode_for(fg),
-							  dev_avail(fg), metal_budget, hip_budget,
-							  p);
+					p.moe_cache_enabled ? fit_detail::try_single_device_cached(
+								      fp, hw, shared, mode_for(fg),
+								      dev_avail(fg), metal_budget,
+								      hip_budget, p)
+							    : fit_detail::try_single_device(
+								      fp, hw, shared, mode_for(fg),
+								      dev_avail(fg), metal_budget,
+								      hip_budget, p);
 				if (!ok_shared)
 					return fail(std::string("explicit speculative: target does "
 					                        "not fit ") +
@@ -403,10 +397,9 @@ FitPlan plan_model_fit_text(const ModelFootprint &fp, const HardwareProfile &hw,
 		if (!ok) {
 			switch (req.policy) {
 			case AutoPolicy::MetalOnly:
-				ok = fit_detail::try_single_device(fp, hw, req,
-				                                   FitExecMode::SingleMetal,
-				                                   avail_metal_other, metal_budget,
-				                                   hip_budget, plan);
+				ok = fit_detail::try_single_device(
+					fp, hw, req, FitExecMode::SingleMetal, avail_metal_other,
+					metal_budget, hip_budget, plan);
 				break;
 			case AutoPolicy::PrefillFirst:
 			case AutoPolicy::HipFirst:
@@ -431,10 +424,9 @@ FitPlan plan_model_fit_text(const ModelFootprint &fp, const HardwareProfile &hw,
 						avail_metal_other, metal_budget, hip_budget, plan);
 				break;
 			case AutoPolicy::MetalFirst:
-				ok = fit_detail::try_single_device(fp, hw, req,
-				                                   FitExecMode::SingleMetal,
-				                                   avail_metal_other, metal_budget,
-				                                   hip_budget, plan);
+				ok = fit_detail::try_single_device(
+					fp, hw, req, FitExecMode::SingleMetal, avail_metal_other,
+					metal_budget, hip_budget, plan);
 				if (!ok && hw.hip_available)
 					ok = fit_detail::try_single_device(
 						fp, hw, req, FitExecMode::SingleHip,
@@ -473,10 +465,9 @@ FitPlan plan_model_fit_text(const ModelFootprint &fp, const HardwareProfile &hw,
 		};
 		switch (req.policy) {
 		case AutoPolicy::MetalOnly:
-			ok = fit_detail::try_single_device_cached(fp, hw, req,
-			                                          FitExecMode::SingleMetal,
-			                                          avail_metal_other, metal_budget,
-			                                          hip_budget, plan);
+			ok = fit_detail::try_single_device_cached(
+				fp, hw, req, FitExecMode::SingleMetal, avail_metal_other,
+				metal_budget, hip_budget, plan);
 			break;
 		case AutoPolicy::PrefillFirst:
 		case AutoPolicy::HipFirst:
@@ -496,10 +487,9 @@ FitPlan plan_model_fit_text(const ModelFootprint &fp, const HardwareProfile &hw,
 					metal_budget, hip_budget, plan);
 			break;
 		case AutoPolicy::MetalFirst:
-			ok = fit_detail::try_single_device_cached(fp, hw, req,
-			                                          FitExecMode::SingleMetal,
-			                                          avail_metal_other, metal_budget,
-			                                          hip_budget, plan);
+			ok = fit_detail::try_single_device_cached(
+				fp, hw, req, FitExecMode::SingleMetal, avail_metal_other,
+				metal_budget, hip_budget, plan);
 			if (!ok && hw.hip_available)
 				ok = fit_detail::try_single_device_cached(
 					fp, hw, req, FitExecMode::SingleHip, avail_hip_single,
@@ -534,13 +524,12 @@ FitPlan plan_model_fit_text(const ModelFootprint &fp, const HardwareProfile &hw,
 
 	if (cache_ok) {
 		return fail(std::string(auto_policy_name(req.policy)) + ": " +
-		            fit_detail::build_moe_cache_floor_diagnostic(fp, req, avail_metal,
-		                                                         avail_hip,
-		                                                         hw.hip_available));
+		            fit_detail::build_moe_cache_floor_diagnostic(
+				    fp, req, avail_metal, avail_hip, hw.hip_available));
 	}
 
-	const uint32_t req_ctx =
-		req.requested_context_len > 0u ? req.requested_context_len : fit_detail::kMinAutoContext;
+	const uint32_t req_ctx = req.requested_context_len > 0u ? req.requested_context_len
+	                                                        : fit_detail::kMinAutoContext;
 	const uint32_t slots = std::max<uint32_t>(1u, req.max_batch_size);
 	const uint64_t est_need =
 		fit_detail::compute_exact_partition_bytes(

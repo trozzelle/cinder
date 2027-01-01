@@ -9,8 +9,6 @@
 #include "fit/model_fit/internal/model_fit_internal.h"
 
 #include "core/engine_config.h"
-#include "core/engine_options.h"
-#include "core/mla_model.h"
 #include "core/model_config.h"
 #include "core/vision_config.h"
 #include "fit/model_fit.h"
@@ -31,6 +29,11 @@
 #include <string_view>
 #include <sys/stat.h>
 #include <utility>
+#include "core/audio_vlm_config.h"
+#include "core/isq_types.h"
+#include "core/kv_types.h"
+#include <cstddef>
+#include <vector>
 
 namespace cinder
 {
@@ -228,9 +231,9 @@ uint64_t runtime_overhead_bytes(const ModelConfig &cfg)
 		return 128ull * fit_detail::kMiB + act_scratch;
 	}
 	EngineOptions opts{};
-	const uint32_t ctx_len = cfg.max_seq_len > 0u
-	                                 ? std::min(cfg.max_seq_len, fit_detail::kDefaultAutoContextCap)
-	                                 : 4096u;
+	const uint32_t ctx_len =
+		cfg.max_seq_len > 0u ? std::min(cfg.max_seq_len, fit_detail::kDefaultAutoContextCap)
+				     : 4096u;
 	const uint64_t scratch = estimate_partition_scratch_bytes(cfg, opts, /*experts_only=*/false,
 	                                                          /*has_head=*/true, ctx_len);
 	const uint64_t snac_scratch =

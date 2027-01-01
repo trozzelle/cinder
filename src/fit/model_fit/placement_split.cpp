@@ -8,11 +8,12 @@
 
 #include "core/engine_config.h"
 #include "fit/model_fit.h"
-#include "fit/model_memory_geometry.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include "core/kv_types.h"
+#include <vector>
 
 namespace cinder
 {
@@ -302,7 +303,8 @@ bool try_layer_split(const ModelFootprint &fp, const HardwareProfile &hw, const 
 	resolve_layer_split_embed_head_bytes(fp, non_layer_bytes, embed_est, head_est);
 	const uint64_t avg_layer = fp.n_layers > 0u ? (sum_layers / fp.n_layers) : 0u;
 
-	const uint32_t fixed_split = (req.mode_explicit && req.split_layer > 0u) ? req.split_layer : 0u;
+	const uint32_t fixed_split =
+		(req.mode_explicit && req.split_layer > 0u) ? req.split_layer : 0u;
 	if (fixed_split >= fp.n_layers)
 		return false;
 
@@ -317,8 +319,9 @@ bool try_layer_split(const ModelFootprint &fp, const HardwareProfile &hw, const 
 	if (fixed_split > 0u && fixed_split >= split_limit)
 		return false;
 	for (uint32_t s = 1u; s < split_limit; ++s) {
-		const uint64_t lb =
-			(s - 1u < fp.per_layer_bytes.size()) ? fp.per_layer_bytes[s - 1u] : avg_layer;
+		const uint64_t lb = (s - 1u < fp.per_layer_bytes.size())
+		                            ? fp.per_layer_bytes[s - 1u]
+		                            : avg_layer;
 		prefix_w += lb;
 		if (fixed_split > 0u && s != fixed_split)
 			continue;
@@ -326,8 +329,9 @@ bool try_layer_split(const ModelFootprint &fp, const HardwareProfile &hw, const 
 
 		const uint64_t weight_first = apply_signed_delta(
 			embed_est + prefix_w, mla_kvb_resident_delta(fp, 0u, s, first_gpu));
-		const uint64_t weight_second = apply_signed_delta(
-			head_est + suffix_w, mla_kvb_resident_delta(fp, s, fp.n_layers, second_gpu));
+		const uint64_t weight_second =
+			apply_signed_delta(head_est + suffix_w,
+		                           mla_kvb_resident_delta(fp, s, fp.n_layers, second_gpu));
 
 		uint32_t ctx_1 = 0u, ctx_2 = 0u;
 		uint64_t tot_1 = 0u, tot_2 = 0u;
@@ -340,9 +344,8 @@ bool try_layer_split(const ModelFootprint &fp, const HardwareProfile &hw, const 
 		                           ctx_2, tot_2, 0u, kv_cap_second))
 			continue;
 
-		const bool same_dev =
-			(first_gpu == second_gpu &&
-		         (first_gpu == GpuChoice::Metal || first_gpu == GpuChoice::Hip));
+		const bool same_dev = (first_gpu == second_gpu && (first_gpu == GpuChoice::Metal ||
+		                                                   first_gpu == GpuChoice::Hip));
 		uint32_t ctx = 0u;
 		uint64_t adj_1 = 0u, adj_2 = 0u;
 		if (!reconcile_layer_pair_ctx(fp, req_first, req_second, kv_cap_first,

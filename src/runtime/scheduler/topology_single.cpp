@@ -26,6 +26,7 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#include <string>
 
 namespace cinder
 {
@@ -194,8 +195,8 @@ int SingleTopologyRunner::run_spec_ext_solo_prefill(const PrefillStepContext &ct
 	}
 	if (target_rc != 0 || draft_rc != 0) {
 		int rc = (target_rc != 0) ? target_rc : draft_rc;
-		topology_internal::set_err(
-			ctx.err, "speculative parallel prefill failed (" + std::to_string(rc) + ")");
+		topology_internal::set_err(ctx.err, "speculative parallel prefill failed (" +
+		                                            std::to_string(rc) + ")");
 		return rc;
 	}
 	return 0;

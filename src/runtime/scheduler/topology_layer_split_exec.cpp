@@ -65,8 +65,8 @@ int LayerSplitTopologyRunner::run_layer_split_handoff_between(
 	if (rc != 0) {
 		host_.sync_backends();
 		(void)macrdna_metal_ring_reset(host_.ring());
-		topology_internal::set_err(
-			err, "batched layer-split ring handoff failed (" + std::to_string(rc) + ")");
+		topology_internal::set_err(err, "batched layer-split ring handoff failed (" +
+		                                        std::to_string(rc) + ")");
 		return rc;
 	}
 	handoff_us += topology_internal::elapsed_us(th0, th1);

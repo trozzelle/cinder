@@ -124,9 +124,8 @@ int DisaggTopologyRunner::launch_disagg_prefill(const DisaggJobLaunchSpec &spec,
 					const size_t b = pri->layer_state_bytes(l, spec.target_end);
 					if (b > spec.slot_stride) {
 						topology_internal::set_err(
-							err,
-							"linear layer state exceeds ring "
-							"slot_stride");
+							err, "linear layer state exceeds ring "
+							     "slot_stride");
 						return -EINVAL;
 					}
 					job.packets.push_back(topology_internal::PdTransferPacket{
@@ -143,9 +142,8 @@ int DisaggTopologyRunner::launch_disagg_prefill(const DisaggJobLaunchSpec &spec,
 				const size_t hb = static_cast<size_t>(cn) * h_tok_bytes;
 				if (hb > spec.slot_stride) {
 					topology_internal::set_err(
-						err,
-						"prefill-accel boundary hidden chunk exceeds "
-						"ring slot_stride");
+						err, "prefill-accel boundary hidden chunk exceeds "
+						     "ring slot_stride");
 					return -EINVAL;
 				}
 				job.packets.push_back(topology_internal::PdTransferPacket{

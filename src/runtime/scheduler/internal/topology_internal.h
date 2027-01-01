@@ -9,11 +9,9 @@
 #define CINDER_RUNTIME_SCHEDULER_INTERNAL_TOPOLOGY_INTERNAL_H
 
 #include "backend/common/backend.h"
-#include "core/engine_config.h"
 #include "core/lora_types.h"
 #include "core/model_config.h"
 #include "core/scope_types.h"
-#include "runtime/scheduler/scheduler.h"
 #include "runtime/scheduler/scheduler_topology.h"
 
 #include <macrdna/metal_ring.h>

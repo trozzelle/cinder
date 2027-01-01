@@ -161,9 +161,9 @@ int ExpertSplitTopologyRunner::run_expert_split_layers(const BatchItem *items, u
 					shared, host_.expert_in_offset(),
 					host_.expert_route_offset(), opts.wire_f32, &remote_active);
 		if (lrc != 0) {
-			topology_internal::set_err(err,
-			                           items ? "batched expert-split decode begin failed"
-			                                 : "batched expert-split prefill begin failed");
+			topology_internal::set_err(
+				err, items ? "batched expert-split decode begin failed"
+					   : "batched expert-split prefill begin failed");
 			return lrc;
 		}
 		if (remote_active > 0u) {

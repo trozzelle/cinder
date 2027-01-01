@@ -9,7 +9,6 @@
 
 #include "backend/common/backend.h"
 #include "backend/common/backend_capabilities.h"
-#include "core/engine_config.h"
 #include "core/engine_options.h"
 #include "core/model_config.h"
 #include "core/scope_types.h"
@@ -28,6 +27,10 @@
 #include <memory>
 #include <utility>
 #include <vector>
+#include "core/audio_vlm_config.h"
+#include "core/vision_config.h"
+#include "modalities/audio/audio_embed_cache.h"
+#include "modalities/vision/vision_backend.h"
 
 namespace cinder
 {

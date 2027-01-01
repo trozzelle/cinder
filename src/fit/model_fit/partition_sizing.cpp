@@ -14,6 +14,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include "core/kv_types.h"
+#include "core/model_config.h"
 
 namespace cinder
 {

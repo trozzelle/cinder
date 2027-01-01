@@ -27,6 +27,7 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#include "modalities/inkling2/inkling2_model.h"
 
 namespace cinder
 {
@@ -190,7 +191,8 @@ int LayerSplitTopologyRunner::run_layer_split_solo_prefill(const PrefillStepCont
 			const auto th1 = topology_internal::SteadyClock::now();
 			cons_intervals.emplace_back(th0, th1);
 
-			int rel_rc = macrdna_metal_ring_release_read(host_.ring(), rslot.slot_index);
+			int rel_rc =
+				macrdna_metal_ring_release_read(host_.ring(), rslot.slot_index);
 			if (rc == 0 && rel_rc != 0)
 				rc = rel_rc;
 
@@ -245,8 +247,8 @@ int LayerSplitTopologyRunner::run_layer_split_solo_prefill(const PrefillStepCont
 		host_.sync_backends();
 		(void)macrdna_metal_ring_reset(host_.ring());
 		int rc = prod_rc != 0 ? prod_rc : (cons_rc != 0 ? cons_rc : -EIO);
-		topology_internal::set_err(
-			ctx.err, "layer-split pipelined prefill failed (" + std::to_string(rc) + ")");
+		topology_internal::set_err(ctx.err, "layer-split pipelined prefill failed (" +
+		                                            std::to_string(rc) + ")");
 		return rc;
 	}
 
@@ -300,8 +302,8 @@ int LayerSplitTopologyRunner::run_layer_split_decode_solo(uint32_t sid, const Ba
 		if (prc != 0) {
 			host_.sync_backends();
 			(void)macrdna_metal_ring_reset(host_.ring());
-			topology_internal::set_err(
-				ctx.err, "layer-split solo primary failed (" + std::to_string(prc) + ")");
+			topology_internal::set_err(ctx.err, "layer-split solo primary failed (" +
+			                                            std::to_string(prc) + ")");
 			return prc;
 		}
 		h_us_pri = ls_job_.handoff_us;
@@ -335,7 +337,8 @@ int LayerSplitTopologyRunner::run_layer_split_decode_solo(uint32_t sid, const Ba
 
 	const auto tr0 = topology_internal::SteadyClock::now();
 	macrdna_metal_ring_slot rslot{};
-	int rc = topology_internal::ring_acquire_read_cancelable(host_.ring(), ls_job_.cancel, &rslot);
+	int rc = topology_internal::ring_acquire_read_cancelable(host_.ring(), ls_job_.cancel,
+	                                                         &rslot);
 	if (rc == 0)
 		rc = sec->bind_thread();
 	if (rc == 0)
@@ -386,8 +389,8 @@ int LayerSplitTopologyRunner::run_layer_split_decode_solo(uint32_t sid, const Ba
 	if (rc != 0) {
 		host_.sync_backends();
 		(void)macrdna_metal_ring_reset(host_.ring());
-		topology_internal::set_err(
-			ctx.err, "layer-split solo secondary failed (" + std::to_string(rc) + ")");
+		topology_internal::set_err(ctx.err, "layer-split solo secondary failed (" +
+		                                            std::to_string(rc) + ")");
 		return rc;
 	}
 	if (rb_rc != 0) {
@@ -419,8 +422,8 @@ int LayerSplitTopologyRunner::run_layer_split_decode_microbatch(const DecodeStep
 	if (rc != 0) {
 		host_.sync_backends();
 		(void)macrdna_metal_ring_reset(host_.ring());
-		topology_internal::set_err(
-			ctx.err, "layer-split microbatch primary(A) failed (" + std::to_string(rc) + ")");
+		topology_internal::set_err(ctx.err, "layer-split microbatch primary(A) failed (" +
+		                                            std::to_string(rc) + ")");
 		return rc;
 	}
 	const double h_us_a = ls_job_.handoff_us;
@@ -476,9 +479,8 @@ int LayerSplitTopologyRunner::run_layer_split_decode_microbatch(const DecodeStep
 		host_.sync_backends();
 		(void)macrdna_metal_ring_reset(host_.ring());
 		const int fail_rc = (rc_a != 0) ? rc_a : rc_b_pri;
-		topology_internal::set_err(
-			ctx.err, "layer-split microbatch overlap failed (" +
-			                 std::to_string(fail_rc) + ")");
+		topology_internal::set_err(ctx.err, "layer-split microbatch overlap failed (" +
+		                                            std::to_string(fail_rc) + ")");
 		return fail_rc;
 	}
 	const double h_us_b = ls_job_.handoff_us;
@@ -492,9 +494,8 @@ int LayerSplitTopologyRunner::run_layer_split_decode_microbatch(const DecodeStep
 	if (rc_b != 0) {
 		host_.sync_backends();
 		(void)macrdna_metal_ring_reset(host_.ring());
-		topology_internal::set_err(
-			ctx.err,
-			"layer-split microbatch secondary(B) failed (" + std::to_string(rc_b) + ")");
+		topology_internal::set_err(ctx.err, "layer-split microbatch secondary(B) failed (" +
+		                                            std::to_string(rc_b) + ")");
 		return rc_b;
 	}
 

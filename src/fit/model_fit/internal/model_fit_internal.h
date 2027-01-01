@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <string>
 #include <utility>
+#include "core/kv_types.h"
 
 namespace cinder
 {
@@ -91,9 +92,8 @@ inline int64_t mla_kvb_resident_delta(const ModelFootprint &fp, uint32_t layer_s
 	return delta;
 }
 
-inline void resolve_layer_split_embed_head_bytes(const ModelFootprint &fp,
-                                                 uint64_t non_layer_bytes, uint64_t &embed_est,
-                                                 uint64_t &head_est)
+inline void resolve_layer_split_embed_head_bytes(const ModelFootprint &fp, uint64_t non_layer_bytes,
+                                                 uint64_t &embed_est, uint64_t &head_est)
 {
 	if (fp.token_embd_bytes > 0u || fp.has_state_cfg) {
 		embed_est = std::min(fp.token_embd_bytes, non_layer_bytes);
@@ -185,7 +185,8 @@ bool prefer_layer_split_over_best(const FitRequest &req, GpuChoice first_gpu, Gp
                                   uint32_t best_split);
 bool try_layer_split(const ModelFootprint &fp, const HardwareProfile &hw, const FitRequest &req,
                      uint64_t avail_first, uint64_t avail_second, GpuChoice first_gpu,
-                     GpuChoice second_gpu, uint64_t metal_budget, uint64_t hip_budget, FitPlan &out);
+                     GpuChoice second_gpu, uint64_t metal_budget, uint64_t hip_budget,
+                     FitPlan &out);
 
 bool try_prefill_accel(const ModelFootprint &fp, const HardwareProfile &hw, const FitRequest &req,
                        uint64_t avail_first, uint64_t avail_second, GpuChoice first_gpu,

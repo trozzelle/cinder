@@ -24,6 +24,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "modalities/inkling2/inkling2_model.h"
 
 namespace cinder
 {
@@ -277,7 +278,7 @@ int LayerSplitTopologyRunner::settle_solo_spec_rollback(uint32_t slot_id, uint32
 	if (rb_rc != 0) {
 		topology_internal::set_err(
 			err, "layer-split solo lookahead recurrent rollback failed (" +
-			             std::to_string(rb_rc) + ")");
+				     std::to_string(rb_rc) + ")");
 	}
 	return rb_rc;
 }

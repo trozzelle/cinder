@@ -25,6 +25,8 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include "core/lora_types.h"
+#include <vector>
 
 namespace cinder
 {
@@ -189,7 +191,8 @@ void DisaggTopologyRunner::pd_worker_run_job()
 		if (cancelled_now())
 			return -ECANCELED;
 		struct macrdna_metal_ring_slot rslot{};
-		int arc = topology_internal::ring_acquire_write_cancelable(ring, job.cancel, &rslot);
+		int arc =
+			topology_internal::ring_acquire_write_cancelable(ring, job.cancel, &rslot);
 		if (arc != 0)
 			return arc;
 		const auto &pkt = job.packets[pkt_idx];

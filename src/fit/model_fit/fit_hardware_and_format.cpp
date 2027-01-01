@@ -22,6 +22,9 @@
 #include <string_view>
 #include <sys/sysctl.h>
 #include <utility>
+#include "core/calibration_types.h"
+#include "core/engine_options.h"
+#include <cstddef>
 
 namespace cinder
 {
@@ -160,8 +163,8 @@ float fit_resolve_auto_hip_budget_gb(float requested_gb, uint64_t hip_total_vram
 	if (std::isfinite(requested_gb) && requested_gb > 0.0f)
 		return requested_gb;
 	if (hip_total_vram_bytes > 0u) {
-		const double gib =
-			static_cast<double>(hip_total_vram_bytes) / static_cast<double>(fit_detail::kGiB);
+		const double gib = static_cast<double>(hip_total_vram_bytes) /
+		                   static_cast<double>(fit_detail::kGiB);
 		return static_cast<float>(std::max(1.0, gib * fit_detail::kHipAutoBudgetShare));
 	}
 	return fit_detail::kHipFallbackBudgetGb;
@@ -256,9 +259,10 @@ HardwareProfile detect_host_hardware_profile(bool hip_available, uint64_t hip_to
 			hw.metal_working_set_bytes = wired_mb * fit_detail::kMiB;
 		} else if (hw.host_ram_bytes > 0u) {
 			/* Matches macOS Apple Silicon default recommendedMaxWorkingSetSize heuristic. */
-			const double frac = (hw.host_ram_bytes >= 36ull * fit_detail::kGiB) ? 0.75 : 0.66;
-			hw.metal_working_set_bytes =
-				static_cast<uint64_t>(static_cast<double>(hw.host_ram_bytes) * frac);
+			const double frac =
+				(hw.host_ram_bytes >= 36ull * fit_detail::kGiB) ? 0.75 : 0.66;
+			hw.metal_working_set_bytes = static_cast<uint64_t>(
+				static_cast<double>(hw.host_ram_bytes) * frac);
 		}
 	}
 
@@ -327,7 +331,6 @@ bool fit_request_needs_hip(const FitRequest &req)
 		return !req.has_first_gpu || req.first_gpu == GpuChoice::Hip ||
 		       !req.has_second_gpu || req.second_gpu == GpuChoice::Hip;
 	}
-	return true;
 }
 
 std::string format_fit_plan_json(const ModelFootprint &fp, const HardwareProfile &hw,
@@ -399,9 +402,8 @@ std::string format_fit_plan_text(const std::string &label, const ModelFootprint 
 	os << "\n"
 	   << "Hardware:  Metal budget " << fit_detail::fmt_gib(plan.metal_budget_bytes)
 	   << " | R9700 "
-	   << (hw.hip_available
-	               ? ("online, budget " + fit_detail::fmt_gib(plan.hip_budget_bytes))
-	               : "offline")
+	   << (hw.hip_available ? ("online, budget " + fit_detail::fmt_gib(plan.hip_budget_bytes))
+	                        : "offline")
 	   << "\n"
 	   << "Placement: " << (plan.fits ? "FITS" : "DOES NOT FIT");
 	if (plan.fits) {

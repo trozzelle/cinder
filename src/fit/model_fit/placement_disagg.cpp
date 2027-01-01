@@ -9,12 +9,13 @@
 #include "core/engine_config.h"
 #include "core/model_config.h"
 #include "fit/model_fit.h"
-#include "fit/model_memory_geometry.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <utility>
+#include "core/engine_options.h"
+#include "core/kv_types.h"
 
 namespace cinder
 {
@@ -189,8 +190,9 @@ bool try_prefill_accel(const ModelFootprint &fp, const HardwareProfile &hw, cons
 		fp.total_weight_bytes, mla_kvb_resident_delta(fp, 0u, fp.n_layers, second_gpu));
 	uint64_t prefix_w = 0u;
 	for (uint32_t s = 1u; s < fp.n_layers; ++s) {
-		const uint64_t lb =
-			(s - 1u < fp.per_layer_bytes.size()) ? fp.per_layer_bytes[s - 1u] : avg_layer;
+		const uint64_t lb = (s - 1u < fp.per_layer_bytes.size())
+		                            ? fp.per_layer_bytes[s - 1u]
+		                            : avg_layer;
 		prefix_w += lb;
 		if (fixed_split > 0u && s != fixed_split)
 			continue;
