@@ -95,7 +95,6 @@ LayerProjectionLayout make_layer_projection_layout(const ModelConfig &cfg, int32
                                                    bool qkvz_fused, bool ba_fused)
 {
 	LayerProjectionLayout layout{};
-	layout.layer_idx = layer_idx;
 	layout.d_model = cfg.d_model;
 	layout.qkv_fused = qkv_fused;
 	layout.gate_up_fused = gate_up_fused;
@@ -104,6 +103,7 @@ LayerProjectionLayout make_layer_projection_layout(const ModelConfig &cfg, int32
 	if (layer_idx < 0 || static_cast<uint32_t>(layer_idx) >= cfg.n_layers)
 		return layout;
 
+	layout.layer_idx = layer_idx;
 	const uint32_t l = static_cast<uint32_t>(layer_idx);
 	const LayerKind kind = cfg.layer_kind(l);
 	layout.is_linear_attn = (kind == LayerKind::LinearAttention);
@@ -112,20 +112,28 @@ LayerProjectionLayout make_layer_projection_layout(const ModelConfig &cfg, int32
 	layout.ssm_inner_dim = cfg.ssm_inner_dim;
 	layout.ssm_val_heads = cfg.ssm_val_heads;
 
-	const uint32_t hd = cfg.head_dim_for_layer(l);
-	const uint32_t n_kv = cfg.n_kv_heads_for_layer(l);
 	uint32_t q_dim = 0u;
-	if ((kind == LayerKind::DsaMla || cfg.mla.kv_lora_rank > 0u) && cfg.mla.q_lora_rank == 0u &&
-	    cfg.mla.qk_head_dim() > 0u) {
-		(void)checked_mul_u32(cfg.n_heads, cfg.mla.qk_head_dim(), q_dim);
-	} else {
-		const uint32_t q_mult = cfg.has_attn_output_gate ? 2u : 1u;
-		uint32_t base_q = 0u;
-		if (checked_mul_u32(cfg.n_heads, hd, base_q))
-			(void)checked_mul_u32(base_q, q_mult, q_dim);
-	}
 	uint32_t kv_dim = 0u;
-	(void)checked_mul_u32(n_kv, hd, kv_dim);
+	if (kind == LayerKind::KdaLinearAttention) {
+		uint32_t kda_w = 0u;
+		if (checked_mul_u32(cfg.glm5.kda.num_heads, cfg.glm5.kda.head_dim, kda_w)) {
+			q_dim = kda_w;
+			kv_dim = kda_w;
+		}
+	} else {
+		const uint32_t hd = cfg.head_dim_for_layer(l);
+		const uint32_t n_kv = cfg.n_kv_heads_for_layer(l);
+		if ((kind == LayerKind::DsaMla || cfg.mla.kv_lora_rank > 0u) &&
+		    cfg.mla.q_lora_rank == 0u && cfg.mla.qk_head_dim() > 0u) {
+			(void)checked_mul_u32(cfg.n_heads, cfg.mla.qk_head_dim(), q_dim);
+		} else {
+			const uint32_t q_mult = cfg.has_attn_output_gate ? 2u : 1u;
+			uint32_t base_q = 0u;
+			if (checked_mul_u32(cfg.n_heads, hd, base_q))
+				(void)checked_mul_u32(base_q, q_mult, q_dim);
+		}
+		(void)checked_mul_u32(n_kv, hd, kv_dim);
+	}
 	layout.q_dim = q_dim;
 	layout.kv_dim = kv_dim;
 	return layout;

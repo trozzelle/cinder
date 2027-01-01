@@ -14,6 +14,7 @@
 #include "formats/weight_materializer.h"
 #include "harness/test_fixtures.h"
 #include "quant/ggml_dequant.h"
+#include "quant/quant_format.h"
 
 #include <cerrno>
 #include <cmath>
@@ -307,6 +308,52 @@ void test_heterogeneous_per_layer_and_negatives()
 	LoraTensor zero_out = make_lora_tensor(0, LoraTarget::AttnO, 64u, 0u);
 	CHECK(resolve_lora_bindings_for_tensor(zero_out, l0, out, &err) == -EINVAL,
 	      "zero out_dim must fail -EINVAL");
+
+	/* Out-of-bounds layer_idx >= cfg.n_layers must leave layout.layer_idx == -1 and fail -EINVAL. */
+	const LayerProjectionLayout oob_l = make_layer_projection_layout(cfg, 2, false, false);
+	CHECK(oob_l.layer_idx == -1, "out-of-bounds layer_idx must remain -1");
+	CHECK(resolve_lora_bindings_for_tensor(make_lora_tensor(2, LoraTarget::AttnO, 64u, 64u),
+	                                       oob_l, out, &err) == -EINVAL,
+	      "out-of-bounds layer direct target must fail -EINVAL");
+
+	/* MLA direct-Q (q_lora_rank == 0) + GLM-5.3 KdaLinearAttention width layout */
+	ModelConfig glm{};
+	glm.n_layers = 2u;
+	glm.d_model = 64u;
+	glm.n_heads = 4u;
+	glm.n_kv_heads = 1u;
+	glm.head_dim = 24u;
+	glm.d_ff = 96u;
+	glm.mla.kv_lora_rank = 32u;
+	glm.mla.q_lora_rank = 0u;
+	glm.mla.qk_nope_head_dim = 16u;
+	glm.mla.qk_rope_head_dim = 8u;
+	glm.glm5.kda.num_heads = 4u;
+	glm.glm5.kda.head_dim = 12u; /* kda_w = 48 (differs from MLA q_dim=96 and kv_dim=24) */
+	glm.layer_kinds = {LayerKind::DsaMla, LayerKind::KdaLinearAttention};
+
+	const LayerProjectionLayout mla_l = make_layer_projection_layout(glm, 0, false, false);
+	CHECK(mla_l.q_dim == 4u * 24u, "MLA direct-Q uses n_heads * qk_head_dim()");
+	CHECK(resolve_lora_bindings_for_tensor(make_lora_tensor(0, LoraTarget::AttnQ, 64u, 96u),
+	                                       mla_l, out, &err) == 0 &&
+	              out.size() == 1u && out[0].out_dim == 96u,
+	      "MLA direct-Q AttnQ binds cleanly");
+
+	const LayerProjectionLayout kda_l = make_layer_projection_layout(glm, 1, false, false);
+	CHECK(kda_l.q_dim == 48u && kda_l.kv_dim == 48u,
+	      "KdaLinearAttention uses kda.num_heads * kda.head_dim for Q/K/V");
+	CHECK(resolve_lora_bindings_for_tensor(make_lora_tensor(1, LoraTarget::AttnQ, 64u, 48u),
+	                                       kda_l, out, &err) == 0 &&
+	              out.size() == 1u && out[0].out_dim == 48u,
+	      "KDA AttnQ binds cleanly");
+	CHECK(resolve_lora_bindings_for_tensor(make_lora_tensor(1, LoraTarget::AttnK, 64u, 48u),
+	                                       kda_l, out, &err) == 0 &&
+	              out.size() == 1u && out[0].out_dim == 48u,
+	      "KDA AttnK binds cleanly");
+	CHECK(resolve_lora_bindings_for_tensor(make_lora_tensor(1, LoraTarget::AttnQkv, 64u, 144u),
+	                                       kda_l, out, &err) == 0 &&
+	              out.size() == 3u && out[2].b_row_offset == 96u,
+	      "KDA fused AttnQkv splits into 3x48 slices");
 }
 
 void test_load_expert_vec_f32()
@@ -375,18 +422,93 @@ void test_load_expert_vec_f32()
 	check_vec("blk.0.ffn_down_exps.bias", 1u, f16_vals);
 	check_vec("blk.0.ffn_up_exps.bias", 1u, bf16_vals);
 
-	/* OOB expert_id and NaN payload must fail -EINVAL */
+	/* OOB expert_id, intra-row width mismatch, NaN payload, and 2-plane scaled GgmlBlock checks */
 	const TensorView *tv_f32 = store->find_tensor("blk.0.ffn_gate_up_exps.bias");
+	CHECK(tv_f32 != nullptr, "find blk.0.ffn_gate_up_exps.bias");
 	std::vector<float> out;
-	if (tv_f32)
+	if (tv_f32) {
 		CHECK(load_expert_vec_f32(*store, *tv_f32, 2u, 4u, out, &err) == -EINVAL,
 		      "OOB expert_id must fail -EINVAL");
-	const TensorView *tv_nan = store->find_tensor("blk.0.ffn_gate_proj.bias");
-	if (!tv_nan)
-		tv_nan = store->find_tensor("blk.0.ffn_gate_exps.bias");
+		CHECK(load_expert_vec_f32(*store, *tv_f32, 1u, 2u, out, &err) == -EINVAL,
+		      "n_elems < dims[0] intra-row aliasing must fail -EINVAL");
+	}
+	const TensorView *tv_nan = store->find_tensor("blk.0.ffn_gate_exps.bias");
+	CHECK(tv_nan != nullptr, "find blk.0.ffn_gate_exps.bias for NaN check");
 	if (tv_nan)
 		CHECK(load_expert_vec_f32(*store, *tv_nan, 0u, 4u, out, &err) == -EINVAL,
 		      "non-finite expert vec must fail -EINVAL");
+
+	/* Multi-plane GgmlBlock (companion .scale plane) must fail with -ENOTSUP. */
+	struct ScaledVecStore final : ModelStore {
+		std::vector<float> data{1.0f, 2.0f, 3.0f, 4.0f};
+		float gscale = 0.5f;
+		bool is_open() const override
+		{
+			return true;
+		}
+		size_t file_size() const override
+		{
+			return 0u;
+		}
+		size_t shard_count() const override
+		{
+			return 1u;
+		}
+		int parse_model_config(ModelConfig &, std::string *) const override
+		{
+			return 0;
+		}
+		const TensorView *find_tensor(const std::string &) const override
+		{
+			return nullptr;
+		}
+		void for_each_tensor(const std::function<void(const std::string &,
+		                                              const TensorView &)> &) const override
+		{
+		}
+		int materialize_bundle(const TensorView &, std::vector<std::vector<uint8_t>> &,
+		                       WeightBundle &wb, std::string *) const override
+		{
+			wb = WeightBundle{};
+			wb.format = WeightFormat::GgmlBlock;
+			wb.ggml_type = GgmlType::F32;
+			wb.format_flags = kGgmlFlagHasGlobalScale;
+			wb.n_planes = 2u;
+			wb.materialized = true;
+			wb.planes[0] = {reinterpret_cast<const uint8_t *>(data.data()),
+			                data.size() * sizeof(float),
+			                16u,
+			                0u,
+			                PlaneDtype::RawBlock,
+			                PlaneLayout::RowMajor,
+			                1u,
+			                1u,
+			                0u};
+			wb.planes[1] = {reinterpret_cast<const uint8_t *>(&gscale),
+			                sizeof(float),
+			                0u,
+			                0u,
+			                PlaneDtype::F32,
+			                PlaneLayout::InputVec,
+			                1u,
+			                1u,
+			                0u};
+			return 0;
+		}
+		int materialize_tensor(const TensorView &, std::vector<uint8_t> &, const uint8_t **,
+		                       size_t *, std::string *) const override
+		{
+			return -ENOTSUP;
+		}
+	};
+	ScaledVecStore scaled_store;
+	TensorView scaled_tv{};
+	scaled_tv.name = "scaled_bias";
+	scaled_tv.ndims = 2u;
+	scaled_tv.dims[0] = 4u;
+	scaled_tv.dims[1] = 1u;
+	CHECK(load_expert_vec_f32(scaled_store, scaled_tv, 0u, 4u, out, &err) == -ENOTSUP,
+	      "2-plane scaled GgmlBlock expert vec must fail -ENOTSUP");
 }
 
 } /* namespace */

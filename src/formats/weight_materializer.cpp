@@ -138,6 +138,22 @@ int load_expert_vec_f32(const ModelStore &store, const TensorView &tv, uint32_t 
 	out.clear();
 	if (n_elems == 0u)
 		return 0;
+	if (tv.ndims == 2u) {
+		if (tv.dims[0] != static_cast<uint64_t>(n_elems) ||
+		    static_cast<uint64_t>(expert_id) >= tv.dims[1]) {
+			set_err(err, "2D expert vec '" + tv.name + "' shape or expert_id mismatch");
+			return -EINVAL;
+		}
+	} else if (tv.ndims == 1u) {
+		if (tv.dims[0] != static_cast<uint64_t>(n_elems) || expert_id != 0u) {
+			set_err(err,
+			        "1D expert vec '" + tv.name + "' length or expert_id mismatch");
+			return -EINVAL;
+		}
+	} else {
+		set_err(err, "expert vec '" + tv.name + "' must be 1D or 2D");
+		return -EINVAL;
+	}
 
 	WeightBundle bundle{};
 	std::string lerr;
@@ -146,9 +162,11 @@ int load_expert_vec_f32(const ModelStore &store, const TensorView &tv, uint32_t 
 		set_err(err, "materialize expert vec '" + tv.name + "' failed: " + lerr);
 		return (rc < 0) ? rc : -EIO;
 	}
-	if (!weight_format_supports_1d_materialize(bundle.format) || bundle.n_planes == 0u ||
+	if (!weight_format_supports_1d_materialize(bundle.format) || bundle.n_planes != 1u ||
+	    bundle.format_flags != 0u || bundle.planes[0].layout != PlaneLayout::RowMajor ||
 	    !bundle.planes[0].data) {
-		set_err(err, "unsupported bundle format for 1D expert vec '" + tv.name + "'");
+		set_err(err, "unsupported bundle format or extra planes for expert vec '" +
+		                     tv.name + "'");
 		return -ENOTSUP;
 	}
 	if (bundle.ggml_type != GgmlType::F32 && bundle.ggml_type != GgmlType::F16 &&
