@@ -407,6 +407,21 @@ def check_hip_dir_total_nbytes(root: pathlib.Path) -> list[str]:
             )
     return errs
 
+def check_fit_dir_total_nbytes(root: pathlib.Path) -> list[str]:
+    errs: list[str] = []
+    fit_dir = root / "src/fit"
+    if not fit_dir.is_dir():
+        return errs
+    for path in sorted(fit_dir.rglob("*")):
+        if path.is_file() and path.suffix in (".h", ".cpp"):
+            rel = path.relative_to(root).as_posix()
+            if rel in ("src/fit/quant_isq.cpp", "src/fit/head_screen.cpp"):
+                continue
+            errs.extend(
+                check_scheduler_total_nbytes(rel, path.read_text(encoding="utf-8"))
+            )
+    return errs
+
 
 def check_forbidden_includes(
     relpath: str, src: str, forbidden: list[str], allow: set[str] | None = None
@@ -1020,13 +1035,7 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
     errors.extend(check_scheduler_dir_total_nbytes(root))
     errors.extend(check_metal_dir_total_nbytes(root))
     errors.extend(check_hip_dir_total_nbytes(root))
-    for rel in (
-        "src/fit/model_fit.cpp",
-        "src/fit/model_memory_geometry.cpp",
-    ):
-        src = read_rel(rel)
-        if src:
-            errors.extend(check_scheduler_total_nbytes(rel, src))
+    errors.extend(check_fit_dir_total_nbytes(root))
 
     # 4. Format loader header isolation (covers gguf, hf_config, fitq_store, safetensors_hf, and all *_safetensors.{h,cpp}).
     fixed_include_rules = {
@@ -1245,6 +1254,24 @@ def run_self_tests() -> None:
         bad_hip.write_text("size_t z = tv.nbytes;\n", encoding="utf-8")
         errs = check_hip_dir_total_nbytes(hip_root)
         assert len(errs) == 1 and "hip_split_foo.cpp" in errs[0], errs
+
+    with tempfile.TemporaryDirectory() as td:
+        fit_root = pathlib.Path(td)
+        _write_tree(
+            fit_root,
+            {
+                "src/fit/model_fit/footprint_inspect.cpp": "size_t x = tv.total_nbytes();\n",
+                "src/fit/model_fit/internal/model_fit_internal.h": "size_t y = tv.total_nbytes();\n",
+                "src/fit/model_memory_geometry.cpp": "size_t m = tv.total_nbytes();\n",
+                "src/fit/quant_isq.cpp": "dst.nbytes = 0;\n",
+                "src/fit/head_screen.cpp": "wb.planes[0].nbytes = 0;\n",
+            },
+        )
+        assert check_fit_dir_total_nbytes(fit_root) == []
+        bad_fit = fit_root / "src/fit/model_fit/fit_split_foo.cpp"
+        bad_fit.write_text("size_t z = tv.nbytes;\n", encoding="utf-8")
+        errs = check_fit_dir_total_nbytes(fit_root)
+        assert len(errs) == 1 and "fit_split_foo.cpp" in errs[0], errs
 
     # 4. Cross-loader & cross-kernel include check (quotes, angle brackets, relative paths, own header allowlist).
     assert check_forbidden_includes("mlx_safetensors.cpp", '#include "mlx_safetensors.h"\n// #include <gguf.h>\n', ["gguf.h", "*_safetensors.h"], {"mlx_safetensors.h"}) == []
