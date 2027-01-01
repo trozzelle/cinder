@@ -509,6 +509,74 @@ void test_load_expert_vec_f32()
 	scaled_tv.dims[1] = 1u;
 	CHECK(load_expert_vec_f32(scaled_store, scaled_tv, 0u, 4u, out, &err) == -ENOTSUP,
 	      "2-plane scaled GgmlBlock expert vec must fail -ENOTSUP");
+
+	/* 1D per-expert scalar scale tensor [n_experts] queried with n_elems == 1. */
+	struct ScalarScaleStore final : ModelStore {
+		std::vector<float> scales{0.25f, 1.5f, 2.75f};
+		bool is_open() const override
+		{
+			return true;
+		}
+		size_t file_size() const override
+		{
+			return 0u;
+		}
+		size_t shard_count() const override
+		{
+			return 1u;
+		}
+		int parse_model_config(ModelConfig &, std::string *) const override
+		{
+			return 0;
+		}
+		const TensorView *find_tensor(const std::string &) const override
+		{
+			return nullptr;
+		}
+		void for_each_tensor(const std::function<void(const std::string &,
+		                                              const TensorView &)> &) const override
+		{
+		}
+		int materialize_bundle(const TensorView &, std::vector<std::vector<uint8_t>> &,
+		                       WeightBundle &wb, std::string *) const override
+		{
+			wb = WeightBundle{};
+			wb.format = WeightFormat::GgmlBlock;
+			wb.ggml_type = GgmlType::F32;
+			wb.n_planes = 1u;
+			wb.materialized = true;
+			wb.planes[0] = {reinterpret_cast<const uint8_t *>(scales.data()),
+			                scales.size() * sizeof(float),
+			                4u,
+			                0u,
+			                PlaneDtype::RawBlock,
+			                PlaneLayout::RowMajor,
+			                1u,
+			                1u,
+			                0u};
+			return 0;
+		}
+		int materialize_tensor(const TensorView &, std::vector<uint8_t> &, const uint8_t **,
+		                       size_t *, std::string *) const override
+		{
+			return -ENOTSUP;
+		}
+	};
+	ScalarScaleStore scalar_store;
+	TensorView scalar_tv{};
+	scalar_tv.name = "blk.0.ffn_gate_up_exps.scale";
+	scalar_tv.ndims = 1u;
+	scalar_tv.dims[0] = 3u;
+	CHECK(load_expert_vec_f32(scalar_store, scalar_tv, 0u, 1u, out, &err) == 0 &&
+	              out.size() == 1u && std::fabs(out[0] - 0.25f) < 1e-6f,
+	      "1D [n_experts] scalar scale expert 0");
+	CHECK(load_expert_vec_f32(scalar_store, scalar_tv, 2u, 1u, out, &err) == 0 &&
+	              out.size() == 1u && std::fabs(out[0] - 2.75f) < 1e-6f,
+	      "1D [n_experts] scalar scale expert 2");
+	CHECK(load_expert_vec_f32(scalar_store, scalar_tv, 3u, 1u, out, &err) == -EINVAL,
+	      "1D [n_experts] scalar scale OOB expert 3 must fail -EINVAL");
+	CHECK(load_expert_vec_f32(scalar_store, scalar_tv, 1u, 2u, out, &err) == -EINVAL,
+	      "1D [n_experts] non-scalar n_elems=2 expert_id=1 must fail -EINVAL");
 }
 
 } /* namespace */

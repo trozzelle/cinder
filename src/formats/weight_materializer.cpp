@@ -145,7 +145,11 @@ int load_expert_vec_f32(const ModelStore &store, const TensorView &tv, uint32_t 
 			return -EINVAL;
 		}
 	} else if (tv.ndims == 1u) {
-		if (tv.dims[0] != static_cast<uint64_t>(n_elems) || expert_id != 0u) {
+		const bool single_expert_vec =
+			(expert_id == 0u && tv.dims[0] == static_cast<uint64_t>(n_elems));
+		const bool per_expert_scalar =
+			(n_elems == 1u && static_cast<uint64_t>(expert_id) < tv.dims[0]);
+		if (!single_expert_vec && !per_expert_scalar) {
 			set_err(err,
 			        "1D expert vec '" + tv.name + "' length or expert_id mismatch");
 			return -EINVAL;
