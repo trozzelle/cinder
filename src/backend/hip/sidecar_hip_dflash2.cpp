@@ -160,11 +160,18 @@ int SidecarHipHost::build_dflash2(const TargetView &tv, const DFlash2ModelStore 
 	const bool same_width = (H == tcfg.d_model);
 	const bool own_embed = !w.embed_tokens_w.empty();
 	const bool own_head = !w.lm_head_w.empty();
-	if (!own_embed &&
-	    !(same_width && target_embed && target_embed->valid() && target_embed->K == H)) {
-		return set_err(err, -EINVAL,
-		               "DFlash2 checkpoint has no embed_tokens and no target embedding of "
-		               "its width");
+	if (!own_embed) {
+		if (!(same_width && target_embed && target_embed->valid() &&
+		      target_embed->K == H)) {
+			return set_err(err, -EINVAL,
+			               "DFlash2 checkpoint has no embed_tokens and no target "
+			               "embedding of its width");
+		}
+		if (!qreg_.supports_embed(*target_embed)) {
+			return set_err(err, -ENOTSUP,
+			               "DFlash2: target embed_tokens format does not support HIP "
+			               "embedding lookup");
+		}
 	}
 	if (!own_head && !(same_width && target_head && target_head->valid() &&
 	                   target_head->K == H && target_head->R == V)) {
@@ -302,6 +309,11 @@ int SidecarHipHost::build_dflash2(const TargetView &tv, const DFlash2ModelStore 
 		rc = drafter_upload_f16_matrix(m.allocs, w.embed_tokens_w, H, V, m.embed);
 		if (rc != 0)
 			return set_err(err, rc, "DFlash2: uploading embed_tokens failed");
+		if (!qreg_.supports_embed(m.embed)) {
+			return set_err(err, -ENOTSUP,
+			               "DFlash2: embed_tokens format does not support HIP "
+			               "embedding lookup");
+		}
 	}
 	if (own_head) {
 		rc = drafter_build_head(tv, m.allocs, w.lm_head_w, V, H, m.head, m.head_codes2,

@@ -429,19 +429,6 @@ int exl3_gate_up_rows(bool fused_gate_up, uint32_t d_ff_exp, uint32_t &rows)
 /* Launchers                                                                  */
 /* -------------------------------------------------------------------------- */
 
-/* Embedding tables stay GgmlBlock (F32 / F16 / BF16): an EXL3 embedding lookup does not exist. */
-int exl3_hip_launch_embed(const void *,
-			  const HipQuantLaunchCtx &,
-			  const HipWeight &,
-			  void *,
-			  void *,
-			  uint32_t,
-			  uint32_t,
-			  int32_t)
-{
-	return -ENOTSUP;
-}
-
 int exl3_hip_launch_matmul(const void *state,
 			   const HipQuantLaunchCtx &lc,
 			   void *x,
@@ -959,7 +946,7 @@ const HipQuantOps kExl3HipOps = {
 	&exl3_hip_load_functions,
 	&exl3_hip_reset,
 	&exl3_validate_bundle,
-	&exl3_hip_launch_embed,
+	nullptr, /* launch_embed */
 	&exl3_hip_launch_matmul,
 	&exl3_hip_launch_moe_gate_up,
 	&exl3_hip_launch_moe_down,

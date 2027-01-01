@@ -78,8 +78,8 @@ HipQuantRegistry::~HipQuantRegistry()
 int HipQuantRegistry::register_ops(const HipQuantOps &ops, void *state)
 {
 	if (ops.format == WeightFormat::Unknown || !ops.name || !ops.load_functions || !ops.reset ||
-	    !ops.validate_bundle || !ops.launch_embed || !ops.launch_matmul ||
-	    !ops.launch_moe_gate_up || !ops.launch_moe_down)
+	    !ops.validate_bundle || !ops.launch_matmul || !ops.launch_moe_gate_up ||
+	    !ops.launch_moe_down)
 		return -EINVAL;
 	if (impl_->lookup(ops.format) != nullptr)
 		return -EEXIST;
@@ -160,6 +160,16 @@ int HipQuantRegistry::validate_bundle(const WeightBundle &wb, uint32_t K, uint32
 	return e->ops.validate_bundle(wb, K, R, is_expert);
 }
 
+bool HipQuantRegistry::supports_embed(const HipWeight &w) const
+{
+	const auto *e = impl_->lookup(w.format);
+	if (!e || !e->ops.launch_embed)
+		return false;
+	if (e->ops.supports_embed)
+		return e->ops.supports_embed(e->state, w);
+	return true;
+}
+
 bool HipQuantRegistry::supports_grouped_moe(WeightFormat fmt) const
 {
 	const auto *e = impl_->lookup(fmt);
@@ -222,7 +232,7 @@ int HipQuantRegistry::launch_embed(const HipQuantLaunchCtx &lc, const HipWeight 
 	if (!lc.launch_kernel)
 		return -EINVAL;
 	const auto *e = impl_->lookup(emb.format);
-	if (!e)
+	if (!e || !e->ops.launch_embed)
 		return -ENOTSUP;
 	return e->ops.launch_embed(e->state, lc, emb, token_ids_buf, out_ptr, n_tokens, d_model,
 	                           single_tok_id);

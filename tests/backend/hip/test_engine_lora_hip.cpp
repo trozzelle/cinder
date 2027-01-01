@@ -280,7 +280,7 @@ void test_missing_symbols_validation_and_leak_free_teardown(const std::string &m
 		reset_mock();
 		auto hip = create_hip_backend(mock_path, hsaco_path);
 		CHECK(hip != nullptr);
-		CHECK_EQ(hip->load_model(gguf, cfg, 0u, cfg.n_layers, true, true), 0);
+		CHECK_EQ(hip->load_model(gguf, cfg, 0u, 1u, true, true), 0);
 		CHECK_EQ(hip->alloc_state_paged(KvPoolConfig{16u, 2u, 16u}), 0);
 
 		LoraAdapter ad;
@@ -311,9 +311,9 @@ void test_missing_symbols_validation_and_leak_free_teardown(const std::string &m
 		multi.tensors.push_back(
 			make_lora_tensor("blk.0.ffn_gate.weight", 32u, 64u, 4u, 1.5f));
 		multi.tensors.push_back(make_lora_tensor("output.weight", 32u, 32u, 4u, 1.5f));
-		/* Out-of-range layer is ignored when sharded (not an error) */
+		/* Valid off-shard layer (< n_layers) is ignored when sharded (not an error) */
 		multi.tensors.push_back(
-			make_lora_tensor("blk.5.attn_q.weight", 32u, 32u, 4u, 1.5f));
+			make_lora_tensor("blk.1.attn_q.weight", 32u, 32u, 4u, 1.5f));
 		std::sort(multi.tensors.begin(), multi.tensors.end(),
 		          [](const LoraTensor &x, const LoraTensor &y) { return x.key < y.key; });
 
@@ -344,7 +344,7 @@ void test_missing_symbols_validation_and_leak_free_teardown(const std::string &m
 		LoraAdapter bad_kvb;
 		bad_kvb.tensors.push_back(
 			make_lora_tensor("blk.0.attn_kv_b.weight", 32u, 32u, 4u, 1.0f));
-		CHECK_EQ(hip->lora_capability()->load_lora_adapter(2u, bad_kvb, &err), -EINVAL);
+		CHECK_EQ(hip->lora_capability()->load_lora_adapter(2u, bad_kvb, &err), -ENOTSUP);
 		CHECK_EQ(st()->active_allocs - allocs_before, 6);
 
 		/* Mid-upload OOM rollback (1st alloc succeeds, 2nd fails -> zero leaks) */

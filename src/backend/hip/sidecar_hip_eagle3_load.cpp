@@ -276,11 +276,18 @@ int SidecarHipHost::build_eagle3(const TargetView &tv, const Eagle3ModelStore &s
 	const bool same_width = (H == tcfg.d_model);
 	const bool own_embed = !w.embed_tokens_w.empty();
 	const bool own_head = !w.lm_head_w.empty();
-	if (!own_embed &&
-	    !(same_width && target_embed && target_embed->valid() && target_embed->K == H)) {
-		return set_err(err, -EINVAL,
-		               "EAGLE-3 checkpoint has no embed_tokens and no target embedding of "
-		               "its width");
+	if (!own_embed) {
+		if (!(same_width && target_embed && target_embed->valid() &&
+		      target_embed->K == H)) {
+			return set_err(err, -EINVAL,
+			               "EAGLE-3 checkpoint has no embed_tokens and no target "
+			               "embedding of its width");
+		}
+		if (!qreg_.supports_embed(*target_embed)) {
+			return set_err(err, -ENOTSUP,
+			               "EAGLE-3: target embed_tokens format does not support HIP "
+			               "embedding lookup");
+		}
 	}
 	if (!own_head) {
 		if (DV != V) {
@@ -413,6 +420,11 @@ int SidecarHipHost::build_eagle3(const TargetView &tv, const Eagle3ModelStore &s
 		rc = drafter_upload_f16_matrix(m.allocs, w.embed_tokens_w, H, V, m.embed);
 		if (rc != 0)
 			return set_err(err, rc, "EAGLE-3: uploading embed_tokens failed");
+		if (!qreg_.supports_embed(m.embed)) {
+			return set_err(err, -ENOTSUP,
+			               "EAGLE-3: embed_tokens format does not support HIP "
+			               "embedding lookup");
+		}
 	}
 	if (own_head) {
 		rc = drafter_build_head(tv, m.allocs, w.lm_head_w, DV, H, m.head, m.head_codes2,

@@ -358,9 +358,26 @@ int Inkling2HipBackend::upload_model(const Inkling2Weights &w)
 		}
 	}
 
+	if (has_embed_) {
+		const WeightBundle emb_wb = weight_bundle_from_tensor_view(w.token_embd);
+		HipWeight emb_probe{};
+		emb_probe.format = emb_wb.format;
+		emb_probe.type = emb_wb.ggml_type;
+		emb_probe.n_planes = emb_wb.n_planes;
+		emb_probe.bits = emb_wb.bits;
+		emb_probe.group_size = emb_wb.group_size;
+		emb_probe.format_flags = emb_wb.format_flags;
+		emb_probe.format_meta[0] = emb_wb.format_meta[0];
+		emb_probe.format_meta[1] = emb_wb.format_meta[1];
+		if (!quant_registry_.supports_embed(emb_probe))
+			return -ENOTSUP;
+	}
+
 	int rc = 0;
 	if (has_embed_) {
 		rc = upload_matrix(w.token_embd, token_embd_);
+		if (rc == 0 && !quant_registry_.supports_embed(token_embd_))
+			rc = -ENOTSUP;
 		if (rc == 0)
 			rc = upload_vec(w.token_embd_norm, token_embd_norm_);
 	}

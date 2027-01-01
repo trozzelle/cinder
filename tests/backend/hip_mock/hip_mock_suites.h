@@ -24,6 +24,12 @@ void test_hip_fitq_ple_end_to_end(const std::string &mock_lib_path, const std::s
                                   mock_hip_state *(*get_state)(), void (*reset_state)());
 void test_hip_fitq_moe_chunk_cap(const std::string &mock_lib_path, const std::string &hsaco_path,
                                  mock_hip_state *(*get_state)(), void (*reset_state)());
+void test_hip_slice_plan_regressions(const std::string &mock_lib_path,
+                                     const std::string &hsaco_path, mock_hip_state *(*get_state)(),
+                                     void (*reset_state)());
+void test_hip_lora_4quadrant_regressions(const std::string &mock_lib_path,
+                                         const std::string &hsaco_path,
+                                         mock_hip_state *(*get_state)(), void (*reset_state)());
 void test_hip_fp4_end_to_end(const std::string &mock_lib_path, const std::string &hsaco_path,
                              mock_hip_state *(*get_state)(), void (*reset_state)());
 void test_hip_wmma_backend(const std::string &mock_lib_path, const std::string &hsaco_path,

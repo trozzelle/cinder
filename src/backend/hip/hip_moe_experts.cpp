@@ -7,7 +7,7 @@
 #include "backend/hip/quant/hip_quant_ops.h"
 #include "base/log.h"
 #include "core/model_config.h"
-#include "quant/ggml_dequant.h"
+#include "formats/weight_materializer.h"
 #include "quant/quant_format.h"
 
 #include <algorithm>
@@ -65,34 +65,22 @@ int HipBackend::stream_moe_expert_bias(const TensorView &tv, uint32_t d_out, voi
                                        uint32_t global_expert, uint32_t slot,
                                        uint64_t &copied) const
 {
-	if (!dev_base)
+	if (!dev_base || !cached_store_)
 		return -EINVAL;
-	const uint8_t *ptr = nullptr;
-	size_t nbytes = 0u;
-	int rc = cached_store_->materialize_tensor(tv, moe_bias_scratch_, &ptr, &nbytes, nullptr);
-	if (rc != 0 || !ptr)
-		return (rc != 0) ? rc : -EINVAL;
-	const size_t row_bytes = ggml_row_nbytes(tv.type, d_out);
-	const size_t byte_off = static_cast<size_t>(global_expert) * row_bytes;
-	if (row_bytes == 0u || byte_off > nbytes || row_bytes > nbytes - byte_off)
-		return -EINVAL;
+	int rc = cinder::load_expert_vec_f32(*cached_store_, tv, global_expert, d_out,
+	                                     moe_bias_plane_scratch_, moe_bias_f32_, nullptr);
+	if (rc != 0)
+		return rc;
 	const size_t dst_bytes = static_cast<size_t>(d_out) * sizeof(float);
+	if (dst_bytes == 0u)
+		return 0;
 	void *dst = ptr_add_bytes(dev_base, static_cast<size_t>(slot) * dst_bytes);
-	if (tv.type == GgmlType::F32) {
-		rc = memcpy_async(dst, ptr + byte_off, dst_bytes, kHipMemcpyHostToDevice);
-		if (rc == 0 && !moe_bias_scratch_.empty())
-			rc = sync_impl();
-	} else if (tv.type == GgmlType::F16 || tv.type == GgmlType::BF16) {
-		moe_bias_f32_.resize(d_out);
-		dequantize_row(tv.type, ptr + byte_off, d_out, moe_bias_f32_.data());
-		rc = memcpy_async(dst, moe_bias_f32_.data(), dst_bytes, kHipMemcpyHostToDevice);
+	rc = memcpy_async(dst, moe_bias_f32_.data(), dst_bytes, kHipMemcpyHostToDevice);
+	if (rc == 0) {
+		rc = sync_impl();
 		if (rc == 0)
-			rc = sync_impl();
-	} else {
-		return -ENOTSUP;
+			copied += dst_bytes;
 	}
-	if (rc == 0)
-		copied += dst_bytes;
 	return rc;
 }
 /* Streams every tensor of one routed expert (projections and optional biases) into its cache slot. */
