@@ -10,8 +10,11 @@
 #include "text/tokenizer.h"
 
 #include <cerrno>
+#include <cstddef>
+#include <map>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace cinder::scope::router_detail
 {

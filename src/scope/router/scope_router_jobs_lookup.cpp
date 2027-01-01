@@ -13,8 +13,10 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cstddef>
 #include <set>
 #include <utility>
+#include <vector>
 
 namespace cinder::scope::router_detail
 {

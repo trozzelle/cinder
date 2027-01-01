@@ -10,7 +10,9 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstddef>
 #include <utility>
+#include <vector>
 
 namespace cinder::scope::router_detail
 {

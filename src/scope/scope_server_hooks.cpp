@@ -14,9 +14,11 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cstddef>
 #include <iterator>
 #include <mutex>
 #include <utility>
+#include <vector>
 
 namespace cinder::scope
 {

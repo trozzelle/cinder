@@ -384,6 +384,66 @@ class CheckArchitectureTest(unittest.TestCase):
                 bad.stderr,
             )
 
+    def test_scope_internal_header_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_minimal_repo(pathlib.Path(td))
+            for d in (
+                "src/scope/store/internal",
+                "src/scope/router/internal",
+                "src/scope/fit/internal",
+                "src/scope/jobs/internal",
+            ):
+                (repo / d).mkdir(parents=True, exist_ok=True)
+            (
+                repo / "src" / "scope" / "store" / "internal" / "scope_store_internal.h"
+            ).write_text("#pragma once\n", encoding="utf-8")
+            (
+                repo
+                / "src"
+                / "scope"
+                / "router"
+                / "internal"
+                / "scope_router_internal.h"
+            ).write_text("#pragma once\n", encoding="utf-8")
+            # (d) Same-subpackage internal include is allowed
+            (repo / "src" / "scope" / "router" / "scope_router.cpp").write_text(
+                '#include "scope/router/internal/scope_router_internal.h"\n',
+                encoding="utf-8",
+            )
+            ok = run_checker(repo)
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+
+            # (a) Sibling subpackage -> scope/store/internal/ rejected
+            (repo / "src" / "scope" / "router" / "scope_router.cpp").write_text(
+                '#include "scope/router/internal/scope_router_internal.h"\n'
+                '#include "scope/store/internal/scope_store_internal.h"\n',
+                encoding="utf-8",
+            )
+            # (b) Public src/scope/*.h -> scope/router/internal/ rejected
+            (repo / "src" / "scope" / "scope_router.h").write_text(
+                '#include "scope/router/internal/scope_router_internal.h"\n',
+                encoding="utf-8",
+            )
+            # (c) Sibling scope/fit/ -> scope/router/internal/ rejected
+            (repo / "src" / "scope" / "fit" / "scope_fit_corpus.cpp").write_text(
+                '#include "scope/router/internal/scope_router_internal.h"\n',
+                encoding="utf-8",
+            )
+            bad = run_checker(repo)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn(
+                "src/scope/router/scope_router.cpp: includes private internal header 'scope/store/internal/scope_store_internal.h'",
+                bad.stderr,
+            )
+            self.assertIn(
+                "src/scope/scope_router.h: includes private internal header 'scope/router/internal/scope_router_internal.h'",
+                bad.stderr,
+            )
+            self.assertIn(
+                "src/scope/fit/scope_fit_corpus.cpp: includes private internal header 'scope/router/internal/scope_router_internal.h'",
+                bad.stderr,
+            )
+
     def test_legacy_engine_dir_and_include_loc_ceiling(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = make_minimal_repo(pathlib.Path(td))

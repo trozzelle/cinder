@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import fnmatch
 import pathlib
+import posixpath
 import re
 import sys
 import tempfile
@@ -89,6 +90,15 @@ ROUTER_DRAFTER_FNS = frozenset(
         "estimate_router_dflash2_bytes",
         "estimate_router_eagle3_bytes",
     }
+)
+
+SCOPE_INTERNAL_SUBPKGS = frozenset({"router", "fit", "jobs", "store"})
+SCOPE_INTERNAL_PATH_RE = re.compile(
+    r"(?:^|/)scope/(router|fit|jobs|store)/internal(?:/|$)"
+    r"|^(?:\.\./)*(router|fit|jobs|store)/internal(?:/|$)"
+)
+SCOPE_INTERNAL_FILE_RE = re.compile(
+    r"(?:^|/)scope_(router|fit|jobs|store)_internal\.h$"
 )
 
 FORBIDDEN_ZERO_GPU_INCLUDES = (
@@ -582,6 +592,50 @@ def check_option_schema_dups(
     return errs
 
 
+def check_scope_internal_header_isolation(root: pathlib.Path) -> list[str]:
+    errs: list[str] = []
+    inc_re = re.compile(r'^\s*#\s*(?:include|import)\s*["<]([^">]+)[">]')
+    files: list[pathlib.Path] = []
+    for d in (root / "src", root / "apps"):
+        if not d.is_dir():
+            continue
+        for ext in ("*.h", "*.hpp", "*.c", "*.cc", "*.cpp", "*.m", "*.mm"):
+            files.extend(d.rglob(ext))
+
+    for p in sorted(set(files)):
+        rel = p.relative_to(root).as_posix()
+        rel_parts = rel.split("/")
+        includer_subpkg: str | None = None
+        if (
+            len(rel_parts) >= 4
+            and rel_parts[0] == "src"
+            and rel_parts[1] == "scope"
+            and rel_parts[2] in SCOPE_INTERNAL_SUBPKGS
+        ):
+            includer_subpkg = rel_parts[2]
+
+        code = strip_c_comments(p.read_text(encoding="utf-8"))
+        for ln, line in enumerate(code.splitlines(), start=1):
+            m = inc_re.match(line)
+            if not m:
+                continue
+            hdr = m.group(1).strip()
+            norm = posixpath.normpath(hdr.replace("\\", "/"))
+            targets: list[str] = []
+            pm = SCOPE_INTERNAL_PATH_RE.search(norm)
+            if pm:
+                targets.append(pm.group(1) or pm.group(2))
+            fm = SCOPE_INTERNAL_FILE_RE.search(norm)
+            if fm and fm.group(1) not in targets:
+                targets.append(fm.group(1))
+            for tgt_subpkg in targets:
+                if includer_subpkg != tgt_subpkg:
+                    errs.append(
+                        f"{rel}:{ln}: forbidden private scope/{tgt_subpkg} internal header include '{hdr}' outside src/scope/{tgt_subpkg}/"
+                    )
+    return errs
+
+
 def check_no_duplicate_placement_solver(root: pathlib.Path) -> list[str]:
     errs: list[str] = []
     pat = re.compile(r"\bresolve_(?:split_layer|prefill_accel_split_layer|hip_experts)\b")
@@ -1066,6 +1120,7 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
     errors.extend(check_no_mirrored_router_drafter_sizing(root))
     errors.extend(check_no_duplicate_auto_isq_ladder(root))
     errors.extend(check_no_duplicate_placement_solver(root))
+    errors.extend(check_scope_internal_header_isolation(root))
     errors.extend(check_centralized_bound_engine_options(root))
     return errors
 
@@ -1152,6 +1207,7 @@ def run_self_tests() -> None:
             errs.extend(check_no_mirrored_router_drafter_sizing(root, allowlist=frozenset()))
             errs.extend(check_no_duplicate_auto_isq_ladder(root))
             errs.extend(check_no_duplicate_placement_solver(root))
+            errs.extend(check_scope_internal_header_isolation(root))
             errs.extend(
                 check_centralized_bound_engine_options(root, min_cli_exposed=min_cli_exposed)
             )
@@ -1550,6 +1606,43 @@ def run_self_tests() -> None:
         )
     )
     assert len(errs) == 1 and "src/core/engine_options.cpp" in errs[0] and "exceeds limit (6)" in errs[0], errs
+
+    # 7. Scope subpackage internal-header isolation positive + negative checks.
+    scope_split_base = {
+        **base,
+        "src/scope/store/internal/scope_store_internal.h": "#pragma once\n",
+        "src/scope/router/internal/scope_router_internal.h": "#pragma once\n",
+        "src/scope/fit/internal/scope_fit_internal.h": "#pragma once\n",
+        "src/scope/jobs/internal/scope_jobs_internal.h": "#pragma once\n",
+        "src/scope/store/scope_store.cpp": '#include "scope/store/internal/scope_store_internal.h"\n',
+        "src/scope/router/scope_router.cpp": '#include "scope/router/internal/scope_router_internal.h"\n',
+        "src/scope/fit/scope_fit_corpus.cpp": '#include "scope/fit/internal/scope_fit_internal.h"\n',
+        "src/scope/jobs/scope_jobs_api.cpp": '#include "scope/jobs/internal/scope_jobs_internal.h"\n',
+        "src/scope/scope_router.h": '#pragma once\n/* #include "scope/router/internal/scope_router_internal.h" */\n',
+    }
+    assert check_all(scope_split_base) == []
+
+    def with_scope_split(rel: str, text: str) -> dict[str, str]:
+        out = dict(scope_split_base)
+        out[rel] = text
+        return out
+
+    errs = check_all(with_scope_split("src/scope/scope_router.h", '#include "scope/router/internal/scope_router_internal.h"\n'))
+    assert len(errs) == 1 and "src/scope/scope_router.h" in errs[0] and "scope/router" in errs[0], errs
+    errs = check_all(with_scope_split("src/scope/scope_server.cpp", base["src/scope/scope_server.cpp"] + '#include "scope/store/internal/scope_store_internal.h"\n'))
+    assert len(errs) == 1 and "src/scope/scope_server.cpp" in errs[0] and "scope/store" in errs[0], errs
+    errs = check_all(with_scope_split("src/scope/router/scope_router.cpp", '#include "scope/store/internal/scope_store_internal.h"\n'))
+    assert len(errs) == 1 and "src/scope/router/scope_router.cpp" in errs[0] and "scope/store" in errs[0], errs
+    errs = check_all(with_scope_split("src/scope/fit/scope_fit_corpus.cpp", '#include "scope/router/internal/scope_router_internal.h"\n'))
+    assert len(errs) == 1 and "src/scope/fit/scope_fit_corpus.cpp" in errs[0] and "scope/router" in errs[0], errs
+    errs = check_all(with_scope_split("src/scope/jobs/scope_jobs_api.cpp", '#include "scope/fit/internal/scope_fit_internal.h"\n'))
+    assert len(errs) == 1 and "src/scope/jobs/scope_jobs_api.cpp" in errs[0] and "scope/fit" in errs[0], errs
+    errs = check_all(with_scope_split("src/server/server.cpp", '#include "scope/jobs/internal/scope_jobs_internal.h"\n'))
+    assert len(errs) == 1 and "src/server/server.cpp" in errs[0] and "scope/jobs" in errs[0], errs
+    errs = check_all(with_scope_split("apps/cinder-serve/serve_main.cpp", base["apps/cinder-serve/serve_main.cpp"] + '#include "scope_router_internal.h"\n'))
+    assert len(errs) == 1 and "apps/cinder-serve/serve_main.cpp" in errs[0] and "scope_router_internal.h" in errs[0], errs
+    errs = check_all(with_scope_split("src/scope/scope_server.h", '#pragma once\n#include "internal/scope_fit_internal.h"\n'))
+    assert len(errs) == 1 and "src/scope/scope_server.h" in errs[0] and "scope_fit_internal.h" in errs[0], errs
 
 
 if SELF_TEST:

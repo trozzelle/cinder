@@ -8,9 +8,11 @@
 #include "runtime/scheduler/scheduler.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <filesystem>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace cinder::scope::router_detail
 {
