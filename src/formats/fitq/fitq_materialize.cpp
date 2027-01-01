@@ -299,6 +299,10 @@ int FitqStore::materialize_bundle(const TensorView &tv,
 		return ModelStore::materialize_bundle(tv, plane_scratch, out, err);
 
 	const TensorRecipe &rec = recipes_[it->second];
+	if (!tensor_view_shape_matches(tv, rec.view)) {
+		set_err(err, "pre-sliced view shape mismatch in FitqStore: " + tv.name);
+		return -EINVAL;
+	}
 	if (rec.transform == TransformKind::FitqDense) {
 		/* Zero-copy mmap view */
 		out = rec.view.bundle;

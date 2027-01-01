@@ -212,6 +212,8 @@ public:
 	id<MTLBuffer> alloc_zero_buf(size_t bytes);
 	id<MTLBuffer> upload_transient_buf(const void *data, size_t bytes);
 	id<MTLBuffer> upload_raw_buf(const void *data, size_t bytes);
+	int upload_matrix_bundle(const WeightBundle &wb, GgmlType fallback_type, uint32_t K,
+	                         uint32_t R, MetalWeight &out);
 	int upload_matrix_weight(const TensorView &tv, MetalWeight &out);
 	int upload_matrix_row_ranges(const TensorView &tv, const uint32_t *rows, uint32_t n_slices,
 	                             MetalWeight *const *outs, uint64_t start_row = 0u);

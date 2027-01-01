@@ -41,19 +41,12 @@ int HipBackend::materialize_weight_bundle(const TensorView &tv, WeightBundle &wb
 		return -EINVAL;
 	return 0;
 }
-int HipBackend::upload_matrix_weight(const TensorView &tv, HipWeight &out)
+int HipBackend::upload_matrix_bundle(const WeightBundle &wb, uint32_t K, uint32_t R, HipWeight &out)
 {
-	if (tv.ndims < 2u || tv.dims[0] == 0u || tv.dims[1] == 0u ||
-	    tv.dims[0] > std::numeric_limits<uint32_t>::max() ||
-	    tv.dims[1] > std::numeric_limits<uint32_t>::max())
+	if (!wb.materialized || wb.n_planes == 0u || wb.n_planes > kMaxWeightPlanes || K == 0u ||
+	    R == 0u)
 		return -EINVAL;
-
-	WeightBundle wb{};
-	int rc = materialize_weight_bundle(tv, wb);
-	if (rc != 0)
-		return rc;
-	rc = quant_registry_.validate_bundle(wb, static_cast<uint32_t>(tv.dims[0]),
-	                                     static_cast<uint32_t>(tv.dims[1]), false);
+	int rc = quant_registry_.validate_bundle(wb, K, R, false);
 	if (rc != 0)
 		return rc;
 	rc = quant_registry_.prepare_format(wb.format);
@@ -64,8 +57,7 @@ int HipBackend::upload_matrix_weight(const TensorView &tv, HipWeight &out)
 	for (uint32_t p = 0u; p < wb.n_planes; p++) {
 		const WeightPlane &pl = wb.planes[p];
 		uint64_t total = 0u;
-		if (!pl.data || weight_plane_byte_span(pl, tv.dims[1], false, total) != 0 ||
-		    total == 0u ||
+		if (!pl.data || weight_plane_byte_span(pl, R, false, total) != 0 || total == 0u ||
 		    total > static_cast<uint64_t>(std::numeric_limits<size_t>::max()))
 			return -EINVAL;
 		plane_bytes[p] = static_cast<size_t>(total);
@@ -80,8 +72,8 @@ int HipBackend::upload_matrix_weight(const TensorView &tv, HipWeight &out)
 	tmp.format_flags = wb.format_flags;
 	tmp.format_meta[0] = wb.format_meta[0];
 	tmp.format_meta[1] = wb.format_meta[1];
-	tmp.K = static_cast<uint32_t>(tv.dims[0]);
-	tmp.R = static_cast<uint32_t>(tv.dims[1]);
+	tmp.K = K;
+	tmp.R = R;
 
 	for (uint32_t p = 0u; p < wb.n_planes; p++) {
 		tmp.plane_dtypes[p] = wb.planes[p].dtype;
@@ -101,6 +93,20 @@ int HipBackend::upload_matrix_weight(const TensorView &tv, HipWeight &out)
 	release_weight(out);
 	out = tmp;
 	return 0;
+}
+int HipBackend::upload_matrix_weight(const TensorView &tv, HipWeight &out)
+{
+	if (tv.ndims < 2u || tv.dims[0] == 0u || tv.dims[1] == 0u ||
+	    tv.dims[0] > std::numeric_limits<uint32_t>::max() ||
+	    tv.dims[1] > std::numeric_limits<uint32_t>::max())
+		return -EINVAL;
+
+	WeightBundle wb{};
+	int rc = materialize_weight_bundle(tv, wb);
+	if (rc != 0)
+		return rc;
+	return upload_matrix_bundle(wb, static_cast<uint32_t>(tv.dims[0]),
+	                            static_cast<uint32_t>(tv.dims[1]), out);
 }
 /*
  * Materializes a [K, R] matrix bundle once and slices contiguous row ranges of sizes

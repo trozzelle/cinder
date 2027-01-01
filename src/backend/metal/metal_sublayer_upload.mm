@@ -302,78 +302,52 @@ int MetalBackend::upload_altup_stack(const TensorView *t3d,
                                      const std::vector<const TensorView *> &list,
                                      std::vector<MetalWeight> &out)
 {
-	for (auto &w : out)
-		free_weight(w);
-	out.clear();
+	auto cleanup = [&]() {
+		for (auto &w : out)
+			free_weight(w);
+		out.clear();
+	};
+	cleanup();
 	if (!t3d && list.empty())
 		return 0;
 	const uint32_t n_extra = cfg_.altup_num_inputs - 1u;
 	out.resize(n_extra);
 	if (!t3d) {
-		if (list.size() != n_extra)
+		if (list.size() != n_extra) {
+			cleanup();
 			return -EINVAL;
+		}
 		for (uint32_t k = 0u; k < n_extra; k++) {
-			if (!list[k])
+			if (!list[k]) {
+				cleanup();
 				return -EIO;
+			}
 			int rc = upload_matrix_weight(*list[k], out[k]);
-			if (rc != 0)
+			if (rc != 0) {
+				cleanup();
 				return rc;
+			}
 		}
 		return 0;
 	}
 	if (t3d->ndims != 3u || t3d->dims[2] != n_extra || t3d->dims[0] != cfg_.d_model ||
-	    t3d->dims[1] != cfg_.d_model)
+	    t3d->dims[1] != cfg_.d_model) {
+		cleanup();
 		return -EINVAL;
-	WeightBundle wb{};
-	int rc = active_store_->materialize_bundle(*t3d, plane_scratch_, wb, nullptr);
-	if (rc != 0)
-		return rc;
-	if (!wb.materialized || wb.n_planes == 0u || wb.n_planes > kMaxWeightPlanes)
-		return -EINVAL;
-	rc = quant_reg_.validate_bundle(wb, static_cast<uint32_t>(t3d->dims[0]),
-	                                static_cast<uint32_t>(t3d->dims[1]), true);
-	if (rc != 0)
-		return rc;
+	}
+	const uint32_t K = static_cast<uint32_t>(t3d->dims[0]);
+	const uint32_t R = static_cast<uint32_t>(t3d->dims[1]);
 	for (uint32_t k = 0u; k < n_extra; k++) {
-		MetalWeight &dst = out[k];
-		dst.format = wb.format;
-		dst.type = (wb.ggml_type != GgmlType::Unknown) ? wb.ggml_type : t3d->type;
-		dst.n_planes = wb.n_planes;
-		dst.bits = wb.bits;
-		dst.group_size = wb.group_size;
-		dst.format_flags = wb.format_flags;
-		dst.format_meta[0] = wb.format_meta[0];
-		dst.format_meta[1] = wb.format_meta[1];
-		dst.K = static_cast<uint32_t>(t3d->dims[0]);
-		dst.R = static_cast<uint32_t>(t3d->dims[1]);
-		for (uint32_t pl_i = 0u; pl_i < wb.n_planes; pl_i++) {
-			const WeightPlane &pl = wb.planes[pl_i];
-			uint64_t exp_stride = 0u;
-			size_t byte_off = 0u, slice_bytes = 0u;
-			if (!pl.data ||
-			    weight_plane_expert_slice_span(pl, t3d->dims[1], k, 1u, exp_stride,
-			                                   byte_off, slice_bytes) != 0 ||
-			    slice_bytes == 0u) {
-				free_weight(dst);
-				return -EINVAL;
-			}
-			id<MTLBuffer> buf = upload_raw_buf(pl.data + byte_off, slice_bytes);
-			if (buf == nil) {
-				free_weight(dst);
-				return -ENOMEM;
-			}
-			dst.bufs[pl_i] = buf;
-			dst.plane_dtypes[pl_i] = pl.dtype;
-			dst.plane_layouts[pl_i] = pl.layout;
-			dst.row_bytes[pl_i] = pl.row_bytes;
-			dst.plane_bytes[pl_i] = slice_bytes;
-			dst.tile_r[pl_i] = pl.tile_r;
-			dst.tile_k[pl_i] = pl.tile_k;
-			dst.tile_row_phase[pl_i] = pl.tile_row_phase;
-		}
-		if (!quant_reg_.supports_weight(dst)) {
-			free_weight(dst);
-			return -ENOTSUP;
+		WeightBundle raw_1exp{}, wb_2d{};
+		int rc = active_store_->materialize_expert_slice(*t3d, k, plane_scratch_, raw_1exp,
+		                                                 nullptr);
+		if (rc == 0)
+			rc = unwrap_expert_compute_bundle(raw_1exp, K, R, wb_2d);
+		if (rc == 0)
+			rc = upload_matrix_bundle(wb_2d, t3d->type, K, R, out[k]);
+		if (rc != 0) {
+			cleanup();
+			return rc;
 		}
 	}
 	return 0;

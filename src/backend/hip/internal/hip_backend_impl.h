@@ -321,6 +321,7 @@ private:
 	                       uint32_t pos);
 	void invalidate_graphs();
 	int materialize_weight_bundle(const TensorView &tv, WeightBundle &wb);
+	int upload_matrix_bundle(const WeightBundle &wb, uint32_t K, uint32_t R, HipWeight &out);
 	int upload_matrix_weight(const TensorView &tv, HipWeight &out);
 	int upload_matrix_row_ranges(const TensorView &tv, const uint32_t *rows, uint32_t n_slices,
 	                             HipWeight *const *outs);

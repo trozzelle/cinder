@@ -62,40 +62,32 @@ id<MTLBuffer> MetalBackend::upload_raw_buf(const void *data, size_t bytes)
 	return buf;
 }
 
-int MetalBackend::upload_matrix_weight(const TensorView &tv, MetalWeight &out)
+int MetalBackend::upload_matrix_bundle(const WeightBundle &wb, GgmlType fallback_type, uint32_t K,
+                                       uint32_t R, MetalWeight &out)
 {
 	free_weight(out);
-	if (tv.ndims < 2u || tv.dims[0] == 0u || tv.dims[1] == 0u ||
-	    tv.dims[0] > std::numeric_limits<uint32_t>::max() ||
-	    tv.dims[1] > std::numeric_limits<uint32_t>::max())
+	if (!wb.materialized || wb.n_planes == 0u || wb.n_planes > kMaxWeightPlanes || K == 0u ||
+	    R == 0u)
 		return -EINVAL;
-
-	WeightBundle wb{};
-	int rc = active_store_->materialize_bundle(tv, plane_scratch_, wb, nullptr);
-	if (rc != 0)
-		return rc;
-	if (!wb.materialized || wb.n_planes == 0u || wb.n_planes > kMaxWeightPlanes)
-		return -EINVAL;
-	rc = quant_reg_.validate_bundle(wb, static_cast<uint32_t>(tv.dims[0]),
-	                                static_cast<uint32_t>(tv.dims[1]), false);
+	int rc = quant_reg_.validate_bundle(wb, K, R, false);
 	if (rc != 0)
 		return rc;
 
 	out.format = wb.format;
-	out.type = (wb.ggml_type != GgmlType::Unknown) ? wb.ggml_type : tv.type;
+	out.type = (wb.ggml_type != GgmlType::Unknown) ? wb.ggml_type : fallback_type;
 	out.n_planes = wb.n_planes;
 	out.bits = wb.bits;
 	out.group_size = wb.group_size;
 	out.format_flags = wb.format_flags;
 	out.format_meta[0] = wb.format_meta[0];
 	out.format_meta[1] = wb.format_meta[1];
-	out.K = static_cast<uint32_t>(tv.dims[0]);
-	out.R = static_cast<uint32_t>(tv.dims[1]);
+	out.K = K;
+	out.R = R;
 
 	for (uint32_t p = 0u; p < wb.n_planes; p++) {
 		const WeightPlane &pl = wb.planes[p];
 		uint64_t total_bytes = 0u;
-		if (!pl.data || weight_plane_byte_span(pl, tv.dims[1], false, total_bytes) != 0 ||
+		if (!pl.data || weight_plane_byte_span(pl, R, false, total_bytes) != 0 ||
 		    total_bytes == 0u || total_bytes > std::numeric_limits<size_t>::max()) {
 			free_weight(out);
 			return -EINVAL;
@@ -120,6 +112,22 @@ int MetalBackend::upload_matrix_weight(const TensorView &tv, MetalWeight &out)
 		return -ENOTSUP;
 	}
 	return 0;
+}
+
+int MetalBackend::upload_matrix_weight(const TensorView &tv, MetalWeight &out)
+{
+	free_weight(out);
+	if (tv.ndims < 2u || tv.dims[0] == 0u || tv.dims[1] == 0u ||
+	    tv.dims[0] > std::numeric_limits<uint32_t>::max() ||
+	    tv.dims[1] > std::numeric_limits<uint32_t>::max())
+		return -EINVAL;
+
+	WeightBundle wb{};
+	int rc = active_store_->materialize_bundle(tv, plane_scratch_, wb, nullptr);
+	if (rc != 0)
+		return rc;
+	return upload_matrix_bundle(wb, tv.type, static_cast<uint32_t>(tv.dims[0]),
+	                            static_cast<uint32_t>(tv.dims[1]), out);
 }
 
 /*

@@ -1424,12 +1424,14 @@ int SafetensorsRecipeStore::materialize_bundle(const TensorView &tv,
                                                WeightBundle &out, std::string *err) const
 {
 	auto it = recipe_index_.find(tv.name);
+	plane_scratch.clear();
 	if (it == recipe_index_.end()) {
-		plane_scratch.clear();
 		set_err(err, std::string("tensor not found in ") + store_name() + ": " + tv.name);
 		return -ENOENT;
 	}
 	const Recipe &rec = recipes_[it->second];
+	if (!tensor_view_shape_matches(tv, rec.view))
+		return -EINVAL;
 	if (rec.is_custom || rec.common == SfCommonTransform::StackedExperts)
 		return materialize_recipe_bundle(rec, plane_scratch, out, err);
 	return ModelStore::materialize_bundle(rec.view, plane_scratch, out, err);
@@ -1450,11 +1452,8 @@ int SafetensorsRecipeStore::materialize_expert_slice(
 	if (rec.is_custom)
 		return materialize_custom_expert_slice(rec, expert_id, plane_scratch, out, err);
 	if (rec.common == SfCommonTransform::StackedExperts) {
-		if (expert_id >= rec.expert_recipes.size()) {
-			set_err(err, std::string("expert_id out of range in ") + store_name() +
-			                     ": " + tv.name);
+		if (expert_id >= rec.expert_recipes.size())
 			return -EINVAL;
-		}
 		int rc = materialize_recipe_bundle(rec.expert_recipes[expert_id], plane_scratch,
 		                                   out, err);
 		if (rc != 0)

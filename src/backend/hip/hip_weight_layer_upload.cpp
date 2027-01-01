@@ -360,27 +360,57 @@ int HipBackend::upload_altup_set(const TensorView *stacked,
                                  const std::vector<const TensorView *> &list,
                                  std::vector<HipWeight> &out)
 {
+	for (auto &w : out)
+		release_weight(w);
+	out.clear();
 	if (!stacked && list.empty())
 		return 0;
 	const uint32_t n_extra = cfg_.altup_num_inputs - 1u;
 	if (!stacked && list.size() != n_extra)
 		return -EINVAL;
+	if (stacked &&
+	    (stacked->ndims != 3u || stacked->dims[2] != n_extra || stacked->dims[0] == 0u ||
+	     stacked->dims[1] == 0u || stacked->dims[0] > std::numeric_limits<uint32_t>::max() ||
+	     stacked->dims[1] > std::numeric_limits<uint32_t>::max()))
+		return -EINVAL;
+
+	auto cleanup = [&]() {
+		for (auto &w : out)
+			release_weight(w);
+		out.clear();
+	};
 	out.resize(n_extra);
 	for (uint32_t k = 0u; k < n_extra; k++) {
-		TensorView sliced = {};
-		const TensorView *src = nullptr;
+		int rc = 0;
 		if (stacked) {
-			if (slice_weight_expert_2d(*stacked, k, 0u, stacked->dims[1], sliced) != 0)
-				return -EINVAL;
-			src = &sliced;
+			const uint32_t K = static_cast<uint32_t>(stacked->dims[0]);
+			const uint32_t R = static_cast<uint32_t>(stacked->dims[1]);
+			WeightBundle raw_1exp{}, wb_2d{};
+			plane_scratch_.clear();
+			if (active_store_) {
+				rc = active_store_->materialize_expert_slice(
+					*stacked, k, plane_scratch_, raw_1exp, nullptr);
+				if (rc == 0)
+					rc = unwrap_expert_compute_bundle(raw_1exp, K, R, wb_2d);
+			} else {
+				TensorView sliced{};
+				rc = slice_weight_expert_2d(*stacked, k, 0u, R, sliced);
+				if (rc == 0)
+					wb_2d = weight_bundle_from_tensor_view(sliced);
+			}
+			if (rc == 0)
+				rc = upload_matrix_bundle(wb_2d, K, R, out[k]);
 		} else {
-			src = list[k];
+			if (!list[k]) {
+				cleanup();
+				return -EINVAL;
+			}
+			rc = upload_matrix_weight(*list[k], out[k]);
 		}
-		if (!src)
-			return -EINVAL;
-		const int rc = upload_matrix_weight(*src, out[k]);
-		if (rc != 0)
+		if (rc != 0) {
+			cleanup();
 			return rc;
+		}
 	}
 	return 0;
 }
