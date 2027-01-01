@@ -56,10 +56,12 @@ int CpuRefBackend::compute_gemma4_ple_tokens(const int32_t *token_ids, uint32_t 
 
 		if (static_cast<uint64_t>(tid) < ple_vocab) {
 			if (is_3d_tok) {
-				TensorView tok_2d = expert_slice_2d(gemma4_ple_tok_embd_,
-				                                    static_cast<uint32_t>(tid));
-				if (tok_2d.ndims == 0u)
-					return -EINVAL;
+				TensorView tok_2d{};
+				const int s_rc = slice_weight_expert_2d(gemma4_ple_tok_embd_,
+				                                        static_cast<uint32_t>(tid),
+				                                        0u, 0u, tok_2d);
+				if (s_rc != 0)
+					return s_rc;
 				const WeightBundle tok_b = weight_bundle_from_tensor_view(tok_2d);
 				for (uint32_t i = 0u; i < n_local; i++) {
 					const uint32_t gl = layer_start_ + i;
@@ -85,10 +87,29 @@ int CpuRefBackend::compute_gemma4_ple_tokens(const int32_t *token_ids, uint32_t 
 		}
 	}
 
+	const WeightBundle mp_b =
+		gemma4_ple_model_proj_is_fused_
+			? weight_bundle_from_tensor_view(gemma4_ple_model_proj_fused_)
+			: WeightBundle{};
 	std::vector<float> proj_out(static_cast<size_t>(n_tokens) * ple_d);
 	for (uint32_t i = 0u; i < n_local; i++) {
-		matmul(inp_emb.data(), n_tokens, gemma4_ple_model_proj_layers_[i], nullptr,
-		       proj_out.data());
+		if (gemma4_ple_model_proj_is_fused_) {
+			const uint64_t row_base = static_cast<uint64_t>(layer_start_ + i) * ple_d;
+			pool_->parallel_rows(ple_d, [&](uint32_t r0, uint32_t r1) {
+				for (uint32_t r = r0; r < r1; r++) {
+					const uint64_t row_idx = row_base + r;
+					for (uint32_t t = 0u; t < n_tokens; t++) {
+						const float *x_t =
+							inp_emb.data() + static_cast<size_t>(t) * d;
+						proj_out[static_cast<size_t>(t) * ple_d + r] =
+							dot_weight_row(mp_b, row_idx, x_t, d);
+					}
+				}
+			});
+		} else {
+			matmul(inp_emb.data(), n_tokens, gemma4_ple_model_proj_layers_[i], nullptr,
+			       proj_out.data());
+		}
 		for (uint32_t t = 0u; t < n_tokens; t++) {
 			if (batched ? scope_disable_lookup_item(t) : scope_disable_lookup_slot())
 				continue;

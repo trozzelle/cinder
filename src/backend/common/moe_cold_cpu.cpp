@@ -6,8 +6,8 @@
 
 #include "backend/common/moe_cold_cpu.h"
 
-#include "quant/ggml_dequant.h"
 #include "core/mla_model.h"
+#include "formats/weight_materializer.h"
 #include "quant/quant_format.h"
 
 #include <algorithm>
@@ -42,38 +42,6 @@ inline float situ_f32(float g, float u, float beta, float linear_beta)
 	const float g_act = beta * std::tanh(g / beta) * sigmoid_f32(g);
 	const float u_act = linear_beta * std::tanh(u / linear_beta);
 	return g_act * u_act;
-}
-
-/* Read one expert's 1D bias/scale row [n_elems] as FP32 (supports F32/F16/BF16). */
-int load_expert_vec_f32(const ModelStore &store, const TensorView *tv, uint32_t expert_id,
-                        uint32_t n_elems, std::vector<uint8_t> &raw_scratch,
-                        std::vector<float> &out)
-{
-	out.clear();
-	if (!tv || n_elems == 0u)
-		return 0;
-
-	const uint8_t *ptr = nullptr;
-	size_t nbytes = 0u;
-	int rc = store.materialize_tensor(*tv, raw_scratch, &ptr, &nbytes, nullptr);
-	if (rc != 0 || !ptr)
-		return (rc != 0) ? rc : -EINVAL;
-
-	const size_t row_bytes = ggml_row_nbytes(tv->type, n_elems);
-	const size_t byte_off = static_cast<size_t>(expert_id) * row_bytes;
-	if (row_bytes == 0u || byte_off + row_bytes > nbytes)
-		return -EINVAL;
-
-	out.resize(n_elems);
-	const uint8_t *row = ptr + byte_off;
-	if (tv->type == GgmlType::F32) {
-		std::memcpy(out.data(), row, row_bytes);
-	} else if (tv->type == GgmlType::F16 || tv->type == GgmlType::BF16) {
-		dequantize_row(tv->type, row, n_elems, out.data());
-	} else {
-		return -ENOTSUP;
-	}
-	return 0;
 }
 
 int eval_bundle_matvec(const WeightBundle &wb, uint32_t K, uint32_t row_start, uint32_t n_rows,
@@ -132,7 +100,7 @@ int eval_moe_cold_cpu(const ModelStore &store, const ModelConfig &cfg,
 
 	std::vector<std::vector<uint8_t>> up_scratch;
 	std::vector<std::vector<uint8_t>> down_scratch;
-	std::vector<uint8_t> bias_raw;
+	std::vector<std::vector<uint8_t>> bias_plane_scratch;
 	std::vector<float> gu_bias, g_bias, u_bias, d_bias, s_scale;
 
 	for (size_t idx = 0u; idx < n_entries;) {
@@ -173,23 +141,23 @@ int eval_moe_cold_cpu(const ModelStore &store, const ModelConfig &cfg,
 			return rc;
 
 		if (views.fused_gate_up && views.gate_up_bias) {
-			rc = load_expert_vec_f32(store, views.gate_up_bias, eid, 2u * d_ff_exp,
-			                         bias_raw, gu_bias);
+			rc = load_expert_vec_f32(store, *views.gate_up_bias, eid, 2u * d_ff_exp,
+			                         bias_plane_scratch, gu_bias);
 			if (rc != 0)
 				return rc;
 		} else {
 			gu_bias.clear();
 			if (views.gate_bias) {
-				rc = load_expert_vec_f32(store, views.gate_bias, eid, d_ff_exp,
-				                         bias_raw, g_bias);
+				rc = load_expert_vec_f32(store, *views.gate_bias, eid, d_ff_exp,
+				                         bias_plane_scratch, g_bias);
 				if (rc != 0)
 					return rc;
 			} else {
 				g_bias.clear();
 			}
 			if (views.up_bias) {
-				rc = load_expert_vec_f32(store, views.up_bias, eid, d_ff_exp,
-				                         bias_raw, u_bias);
+				rc = load_expert_vec_f32(store, *views.up_bias, eid, d_ff_exp,
+				                         bias_plane_scratch, u_bias);
 				if (rc != 0)
 					return rc;
 			} else {
@@ -198,7 +166,8 @@ int eval_moe_cold_cpu(const ModelStore &store, const ModelConfig &cfg,
 		}
 
 		if (views.down_bias) {
-			rc = load_expert_vec_f32(store, views.down_bias, eid, d, bias_raw, d_bias);
+			rc = load_expert_vec_f32(store, *views.down_bias, eid, d,
+			                         bias_plane_scratch, d_bias);
 			if (rc != 0)
 				return rc;
 		} else {
@@ -207,8 +176,8 @@ int eval_moe_cold_cpu(const ModelStore &store, const ModelConfig &cfg,
 
 		float exp_situ_scale = 1.0f;
 		if (views.is_inkling2 && views.situ_scale) {
-			rc = load_expert_vec_f32(store, views.situ_scale, eid, 1u, bias_raw,
-			                         s_scale);
+			rc = load_expert_vec_f32(store, *views.situ_scale, eid, 1u,
+			                         bias_plane_scratch, s_scale);
 			if (rc != 0)
 				return rc;
 			if (!s_scale.empty())

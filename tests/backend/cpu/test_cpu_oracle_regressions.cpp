@@ -216,22 +216,37 @@ public:
 		*out_nbytes = tv.nbytes;
 		return 0;
 	}
+	void set_corrupt_on_materialize(std::string name, bool corrupt_meta = false)
+	{
+		corrupt_name_ = std::move(name);
+		corrupt_meta_ = corrupt_meta;
+	}
+
 	int materialize_bundle(const TensorView &tv,
 	                       std::vector<std::vector<uint8_t>> &plane_scratch, WeightBundle &out,
 	                       std::string *err) const override
 	{
 		plane_scratch.clear();
-		if (tv.bundle.materialized && tv.bundle.n_planes > 0u) {
+		int rc = 0;
+		if (tv.bundle.materialized && tv.bundle.n_planes > 0u)
 			out = tv.bundle;
-			return 0;
+		else
+			rc = ModelStore::materialize_bundle(tv, plane_scratch, out, err);
+		if (rc == 0 && !corrupt_name_.empty() && tv.name == corrupt_name_) {
+			if (corrupt_meta_)
+				out.format_meta[1] = 0u;
+			else
+				out.planes[0].nbytes = 1u;
 		}
-		return ModelStore::materialize_bundle(tv, plane_scratch, out, err);
+		return rc;
 	}
 
 private:
 	ModelConfig cfg_;
 	std::vector<std::unique_ptr<std::vector<uint8_t>>> storage_;
 	std::unordered_map<std::string, TensorView> views_;
+	std::string corrupt_name_;
+	bool corrupt_meta_ = false;
 };
 
 std::vector<float> rand_vec(size_t n, std::mt19937 &rng, float scale = 0.2f)
@@ -250,6 +265,39 @@ void build_base_attn_layer(MemStore &st, const std::string &pfx, uint32_t d, uin
 	st.add_f32(pfx + "attn_k.weight", {d, nkv * hd}, rand_vec(d * nkv * hd, rng, 0.1f));
 	st.add_f32(pfx + "attn_v.weight", {d, nkv * hd}, rand_vec(d * nkv * hd, rng, 0.1f));
 	st.add_f32(pfx + "attn_output.weight", {nh * hd, d}, rand_vec(nh * hd * d, rng, 0.1f));
+}
+
+ModelConfig make_base_cfg(ArchKind arch, uint32_t v, uint32_t nl, uint32_t d, uint32_t nh,
+                          uint32_t nkv, uint32_t hd, uint32_t dff)
+{
+	ModelConfig cfg{};
+	cfg.arch = arch;
+	cfg.vocab_size = v;
+	cfg.n_layers = nl;
+	cfg.d_model = d;
+	cfg.n_heads = nh;
+	cfg.n_kv_heads = nkv;
+	cfg.head_dim = hd;
+	cfg.d_ff = dff;
+	cfg.rms_eps = 1e-6f;
+	cfg.rope_theta = 10000.0f;
+	return cfg;
+}
+
+void add_embed_head_and_ffn(MemStore &st, uint32_t d, uint32_t v, uint32_t n_layers, uint32_t dff,
+                            std::mt19937 &rng)
+{
+	st.add_f32("token_embd.weight", {d, v}, rand_vec(d * v, rng, 0.1f));
+	st.add_f32("output_norm.weight", {d}, std::vector<float>(d, 1.0f));
+	st.add_f32("output.weight", {d, v}, rand_vec(d * v, rng, 0.1f));
+	for (uint32_t l = 0u; l < n_layers; l++) {
+		const std::string p = "blk." + std::to_string(l) + ".";
+		st.add_f32(p + "attn_norm.weight", {d}, std::vector<float>(d, 1.0f));
+		st.add_f32(p + "ffn_norm.weight", {d}, std::vector<float>(d, 1.0f));
+		st.add_f32(p + "ffn_gate.weight", {d, dff}, rand_vec(d * dff, rng, 0.1f));
+		st.add_f32(p + "ffn_up.weight", {d, dff}, rand_vec(d * dff, rng, 0.1f));
+		st.add_f32(p + "ffn_down.weight", {dff, d}, rand_vec(dff * d, rng, 0.1f));
+	}
 }
 
 void test_cpu_moe_non_interleaved_fused_exl3_parity()
@@ -440,29 +488,11 @@ void test_cpu_mhc_inferred_low_rank_and_fused_exl3()
 void test_cpu_lora_rejects_malformed_payloads()
 {
 	const uint32_t V = 16u, D = 32u, NH = 4u, NKV = 2u, HD = 8u, DFF = 64u;
-	ModelConfig cfg{};
-	cfg.arch = ArchKind::Qwen3;
-	cfg.vocab_size = V;
-	cfg.n_layers = 1u;
-	cfg.d_model = D;
-	cfg.n_heads = NH;
-	cfg.n_kv_heads = NKV;
-	cfg.head_dim = HD;
-	cfg.d_ff = DFF;
-	cfg.rms_eps = 1e-6f;
-	cfg.rope_theta = 10000.0f;
-
+	ModelConfig cfg = make_base_cfg(ArchKind::Qwen3, V, 1u, D, NH, NKV, HD, DFF);
 	std::mt19937 rng(9001u);
 	MemStore st(cfg);
-	st.add_f32("token_embd.weight", {D, V}, rand_vec(D * V, rng, 0.1f));
-	st.add_f32("output_norm.weight", {D}, std::vector<float>(D, 1.0f));
-	st.add_f32("output.weight", {D, V}, rand_vec(D * V, rng, 0.1f));
-	st.add_f32("blk.0.attn_norm.weight", {D}, std::vector<float>(D, 1.0f));
-	st.add_f32("blk.0.ffn_norm.weight", {D}, std::vector<float>(D, 1.0f));
+	add_embed_head_and_ffn(st, D, V, 1u, DFF, rng);
 	build_base_attn_layer(st, "blk.0.", D, NH, NKV, HD, rng);
-	st.add_f32("blk.0.ffn_gate.weight", {D, DFF}, rand_vec(D * DFF, rng, 0.1f));
-	st.add_f32("blk.0.ffn_up.weight", {D, DFF}, rand_vec(D * DFF, rng, 0.1f));
-	st.add_f32("blk.0.ffn_down.weight", {DFF, D}, rand_vec(DFF * D, rng, 0.1f));
 
 	auto be = create_cpu_backend();
 	CHECK(be->load_model(st, cfg, 0u, 1u, true, true) == 0, "load base for LoRA");
@@ -526,6 +556,214 @@ void test_cpu_lora_rejects_malformed_payloads()
 	std::printf("[PASS] cpu_lora_rejects_malformed_payloads\n");
 }
 
+void test_cpu_lora_fused_adapter_to_split_base_parity()
+{
+	const uint32_t V = 16u, D = 16u, NH = 2u, NKV = 1u, HD = 8u, DFF = 24u;
+	const uint32_t KH = 2u, VH = 2u, KD = 4u, VD = 4u, CONV_K = 2u;
+	const uint32_t SSM_INNER = VH * VD, SSM_QKV = 2u * KH * KD + SSM_INNER;
+	ModelConfig cfg = make_base_cfg(ArchKind::Qwen35, V, 2u, D, NH, NKV, HD, DFF);
+	cfg.layer_kinds = {LayerKind::FullAttention, LayerKind::LinearAttention};
+	cfg.ssm_key_heads = KH;
+	cfg.ssm_val_heads = VH;
+	cfg.ssm_key_dim = KD;
+	cfg.ssm_val_dim = VD;
+	cfg.ssm_conv_kernel = CONV_K;
+	cfg.ssm_qkv_dim = SSM_QKV;
+	cfg.ssm_inner_dim = SSM_INNER;
+
+	std::mt19937 rng(4242u);
+	MemStore st(cfg);
+	add_embed_head_and_ffn(st, D, V, 2u, DFF, rng);
+	build_base_attn_layer(st, "blk.0.", D, NH, NKV, HD, rng);
+	st.add_f32("blk.1.attn_qkv.weight", {D, SSM_QKV}, rand_vec(D * SSM_QKV, rng, 0.1f));
+	st.add_f32("blk.1.attn_gate.weight", {D, SSM_INNER}, rand_vec(D * SSM_INNER, rng, 0.1f));
+	st.add_f32("blk.1.ssm_beta.weight", {D, VH}, rand_vec(D * VH, rng, 0.1f));
+	st.add_f32("blk.1.ssm_alpha.weight", {D, VH}, rand_vec(D * VH, rng, 0.1f));
+	st.add_f32("blk.1.ssm_dt.bias", {VH}, rand_vec(VH, rng, 0.1f));
+	st.add_f32("blk.1.ssm_a", {VH}, rand_vec(VH, rng, 0.1f));
+	st.add_f32("blk.1.ssm_conv1d.weight", {CONV_K, SSM_QKV},
+	           rand_vec(CONV_K * SSM_QKV, rng, 0.1f));
+	st.add_f32("blk.1.ssm_norm.weight", {VD}, std::vector<float>(VD, 1.0f));
+	st.add_f32("blk.1.ssm_out.weight", {SSM_INNER, D}, rand_vec(SSM_INNER * D, rng, 0.1f));
+
+	auto be = create_cpu_backend();
+	CHECK(be->load_model(st, cfg, 0u, 2u, true, true) == 0, "load hybrid split base");
+	CHECK(be->alloc_state_paged(KvPoolConfig{16u, 1u, 16u}) == 0, "alloc kv");
+	LoraCapability *lc = be->lora_capability();
+	CHECK(lc != nullptr, "cpu LoraCapability");
+
+	auto make_t = [&](int32_t l, LoraTarget tgt, uint32_t out_d, uint32_t r,
+	                  const std::vector<uint16_t> &a, const std::vector<uint16_t> &b) {
+		return LoraTensor{{l, tgt}, lora_target_name(tgt), D, out_d, r, 1.5f, a, b};
+	};
+	auto rand_f16 = [&](size_t n) {
+		auto fv = rand_vec(n, rng, 0.3f);
+		std::vector<uint16_t> v(n);
+		for (size_t i = 0u; i < n; i++)
+			v[i] = f32_to_f16(fv[i]);
+		return v;
+	};
+	auto slice_b = [](const std::vector<uint16_t> &b, uint32_t r, uint32_t off, uint32_t cnt) {
+		return std::vector<uint16_t>(b.begin() + static_cast<ptrdiff_t>(off * r),
+		                             b.begin() + static_cast<ptrdiff_t>((off + cnt) * r));
+	};
+
+	const uint32_t R = 3u, Q0 = NH * HD, KV0 = NKV * HD;
+	const auto a_qkv = rand_f16(R * D), b_qkv = rand_f16((Q0 + 2u * KV0) * R);
+	const auto a_gu = rand_f16(R * D), b_gu = rand_f16(2u * DFF * R);
+	const auto a_qkvz = rand_f16(R * D), b_qkvz = rand_f16((SSM_QKV + SSM_INNER) * R);
+	const auto a_ba = rand_f16(R * D), b_ba = rand_f16(2u * VH * R);
+
+	LoraAdapter fused_ad, split_ad;
+	fused_ad.tensors = {make_t(0, LoraTarget::AttnQkv, Q0 + 2u * KV0, R, a_qkv, b_qkv),
+	                    make_t(0, LoraTarget::FfnGateUp, 2u * DFF, R, a_gu, b_gu),
+	                    make_t(1, LoraTarget::AttnQkvz, SSM_QKV + SSM_INNER, R, a_qkvz, b_qkvz),
+	                    make_t(1, LoraTarget::SsmBa, 2u * VH, R, a_ba, b_ba)};
+	split_ad.tensors = {
+		make_t(0, LoraTarget::AttnQ, Q0, R, a_qkv, slice_b(b_qkv, R, 0u, Q0)),
+		make_t(0, LoraTarget::AttnK, KV0, R, a_qkv, slice_b(b_qkv, R, Q0, KV0)),
+		make_t(0, LoraTarget::AttnV, KV0, R, a_qkv, slice_b(b_qkv, R, Q0 + KV0, KV0)),
+		make_t(0, LoraTarget::FfnGate, DFF, R, a_gu, slice_b(b_gu, R, 0u, DFF)),
+		make_t(0, LoraTarget::FfnUp, DFF, R, a_gu, slice_b(b_gu, R, DFF, DFF)),
+		make_t(1, LoraTarget::AttnQkv, SSM_QKV, R, a_qkvz, slice_b(b_qkvz, R, 0u, SSM_QKV)),
+		make_t(1, LoraTarget::AttnGate, SSM_INNER, R, a_qkvz,
+	               slice_b(b_qkvz, R, SSM_QKV, SSM_INNER)),
+		make_t(1, LoraTarget::SsmBeta, VH, R, a_ba, slice_b(b_ba, R, 0u, VH)),
+		make_t(1, LoraTarget::SsmAlpha, VH, R, a_ba, slice_b(b_ba, R, VH, VH))};
+
+	std::string err;
+	CHECK(lc->load_lora_adapter(1u, fused_ad, &err) == 0, err.c_str());
+	CHECK(lc->load_lora_adapter(2u, split_ad, &err) == 0, err.c_str());
+	LoraAdapter kvb_ad;
+	kvb_ad.tensors = {make_t(0, LoraTarget::AttnKvB, D, R, a_qkv, rand_f16(D * R))};
+	CHECK(lc->load_lora_adapter(3u, kvb_ad, &err) == -ENOTSUP, "AttnKvB must return -ENOTSUP");
+
+	auto run_step = [&](uint32_t ad_id, std::vector<float> &logits) {
+		if (ad_id == 0u) {
+			CHECK(lc->set_active_loras(nullptr, 0u) == 0, "clear active LoRA");
+		} else {
+			ActiveLoraBinding b{ad_id, 1.0f};
+			CHECK(lc->set_active_loras(&b, 1u) == 0, "set active LoRA");
+		}
+		be->reset_slot(0u);
+		const int32_t toks[2] = {1, 4};
+		CHECK(be->embed_tokens(toks, 2u) == 0, "embed");
+		CHECK(be->run_layer_range_slot(0u, 2u, 0u, 0u, 2u) == 0, "run layers");
+		logits.assign(2u * V, 0.0f);
+		CHECK(be->final_norm_and_lm_head(2u, false, logits.data()) == 0, "head");
+	};
+	std::vector<float> out_base, out_fused, out_split;
+	run_step(0u, out_base);
+	run_step(1u, out_fused);
+	run_step(2u, out_split);
+	float diff_fs = 0.0f, diff_base = 0.0f;
+	for (size_t i = 0u; i < out_fused.size(); i++) {
+		diff_fs = std::max(diff_fs, std::fabs(out_fused[i] - out_split[i]));
+		diff_base = std::max(diff_base, std::fabs(out_fused[i] - out_base[i]));
+	}
+	CHECK(diff_base > 1e-3f && diff_fs < 1e-5f,
+	      "fused adapter -> split base must match split adapter and perturb logits");
+	std::printf("[PASS] cpu_lora_fused_adapter_to_split_base_parity (max_abs=%.3e)\n", diff_fs);
+}
+
+void test_cpu_hard_error_rejects_malformed_fused_projections()
+{
+	const uint32_t V = 16u, D = 128u, NH = 4u, NKV = 2u, HD = 32u, DFF = 64u;
+	const uint32_t IDX_NH = 2u, IDX_HD = 16u, KH = 2u, VH = 2u, KD = 4u, VD = 4u, CONV_K = 2u;
+	const uint32_t SSM_INNER = VH * VD, SSM_QKV = 2u * KH * KD + SSM_INNER;
+	for (int which = 0; which < 3; which++) {
+		ModelConfig cfg = make_base_cfg(ArchKind::Qwen35, V, 1u, D, NH, NKV, HD, DFF);
+		std::mt19937 rng(7700u + static_cast<uint32_t>(which));
+		MemStore st(cfg);
+		add_embed_head_and_ffn(st, D, V, 1u, DFF, rng);
+		const char *target = nullptr;
+		if (which == 0) {
+			cfg.indexer_n_heads = IDX_NH;
+			cfg.indexer_head_dim = IDX_HD;
+			cfg.indexer_kpool = 4u;
+			cfg.compress_ratios = {4u};
+			build_base_attn_layer(st, "blk.0.", D, NH, NKV, HD, rng);
+			st.add_exl3("blk.0.indexer.qk_proj.weight", D, (IDX_NH + 1u) * IDX_HD, 1u,
+			            false, 4u, Exl3Codebook::Mcg, rng, 0.2f);
+			target = "blk.0.indexer.qk_proj.weight";
+		} else {
+			cfg.layer_kinds = {LayerKind::LinearAttention};
+			cfg.ssm_key_heads = KH;
+			cfg.ssm_val_heads = VH;
+			cfg.ssm_key_dim = KD;
+			cfg.ssm_val_dim = VD;
+			cfg.ssm_conv_kernel = CONV_K;
+			cfg.ssm_qkv_dim = SSM_QKV;
+			cfg.ssm_inner_dim = SSM_INNER;
+			st.add_exl3("blk.0.attn_qkvz.weight", D, SSM_QKV + SSM_INNER, 1u, false, 4u,
+			            Exl3Codebook::Mcg, rng, 0.2f);
+			st.add_exl3("blk.0.ssm_ba.weight", D, 2u * VH, 1u, false, 4u,
+			            Exl3Codebook::Mcg, rng, 0.2f);
+			st.add_f32("blk.0.ssm_dt.bias", {VH}, rand_vec(VH, rng, 0.1f));
+			st.add_f32("blk.0.ssm_a", {VH}, rand_vec(VH, rng, 0.1f));
+			st.add_f32("blk.0.ssm_conv1d.weight", {CONV_K, SSM_QKV},
+			           rand_vec(CONV_K * SSM_QKV, rng, 0.1f));
+			st.add_f32("blk.0.ssm_norm.weight", {VD}, std::vector<float>(VD, 1.0f));
+			st.add_f32("blk.0.ssm_out.weight", {SSM_INNER, D},
+			           rand_vec(SSM_INNER * D, rng, 0.1f));
+			target = (which == 1) ? "blk.0.attn_qkvz.weight" : "blk.0.ssm_ba.weight";
+		}
+		CHECK(create_cpu_backend()->load_model(st, cfg, 0u, 1u, true, true) == 0,
+		      "valid fused EXL3 model must load before corruption");
+		st.set_corrupt_on_materialize(target, true);
+		CHECK(create_cpu_backend()->load_model(st, cfg, 0u, 1u, true, true) < 0,
+		      "malformed fused idx_qk/qkvz/ba must fail HardError without fallback");
+	}
+	std::printf("[PASS] cpu_hard_error_rejects_malformed_fused_projections\n");
+}
+
+void test_cpu_gemma4_2d_fused_ple_model_proj_exl3()
+{
+	const uint32_t V = 16u, D = 128u, NH = 4u, NKV = 2u, HD = 32u, DFF = 64u, PLE_D = 16u;
+	ModelConfig cfg = make_base_cfg(ArchKind::Gemma4, V, 2u, D, NH, NKV, HD, DFF);
+	cfg.gemma4_ple_dim = PLE_D;
+	cfg.gemma4_ple_vocab_size = V;
+	cfg.embed_scale = std::sqrt(static_cast<float>(D));
+
+	std::mt19937 rng(8811u);
+	MemStore st(cfg);
+	add_embed_head_and_ffn(st, D, V, 2u, DFF, rng);
+	st.add_f32("per_layer_token_embd.weight", {2u * PLE_D, V},
+	           rand_vec(2u * PLE_D * V, rng, 0.1f));
+	st.add_exl3("per_layer_model_proj.weight", D, 2u * PLE_D, 1u, false, 4u, Exl3Codebook::Mcg,
+	            rng, 0.2f);
+	st.add_f32("per_layer_proj_norm.weight", {PLE_D}, std::vector<float>(PLE_D, 1.0f));
+	for (uint32_t l = 0u; l < 2u; l++) {
+		const std::string p = "blk." + std::to_string(l) + ".";
+		build_base_attn_layer(st, p, D, NH, NKV, HD, rng);
+		st.add_f32(p + "inp_gate.weight", {D, PLE_D}, rand_vec(D * PLE_D, rng, 0.1f));
+		st.add_f32(p + "proj.weight", {PLE_D, D}, rand_vec(PLE_D * D, rng, 0.1f));
+		st.add_f32(p + "post_norm.weight", {D}, std::vector<float>(D, 1.0f));
+	}
+	auto st_f32 = st.clone_as_f32();
+	CHECK(st_f32 != nullptr, "clone_as_f32 gemma4");
+
+	auto run_be = [&](const ModelStore &s, std::vector<float> &logits) {
+		auto be = create_cpu_backend();
+		CHECK(be->load_model(s, cfg, 0u, 2u, true, true) == 0, "load gemma4");
+		CHECK(be->alloc_state_paged(KvPoolConfig{16u, 1u, 16u}) == 0, "alloc kv gemma4");
+		const int32_t toks[2] = {2, 7};
+		CHECK(be->set_ple_tokens_slot(0u, toks, 0u, 2u) == 0, "set_ple_tokens");
+		CHECK(be->embed_tokens(toks, 2u) == 0, "embed");
+		CHECK(be->run_layer_range_slot(0u, 2u, 0u, 0u, 2u) == 0, "run");
+		logits.assign(2u * V, 0.0f);
+		CHECK(be->final_norm_and_lm_head(2u, false, logits.data()) == 0, "head");
+	};
+	std::vector<float> out_exl3, out_f32;
+	run_be(st, out_exl3);
+	run_be(*st_f32, out_f32);
+	float max_abs = 0.0f;
+	for (size_t i = 0u; i < out_exl3.size(); i++)
+		max_abs = std::max(max_abs, std::fabs(out_exl3[i] - out_f32[i]));
+	CHECK(max_abs < 1e-4f, "Gemma 4 2D fused EXL3 PLE model_proj must match F32 reference");
+	std::printf("[PASS] cpu_gemma4_2d_fused_ple_model_proj_exl3 (max_abs=%.3e)\n", max_abs);
+}
+
 } /* namespace */
 
 int main()
@@ -533,5 +771,8 @@ int main()
 	test_cpu_moe_non_interleaved_fused_exl3_parity();
 	test_cpu_mhc_inferred_low_rank_and_fused_exl3();
 	test_cpu_lora_rejects_malformed_payloads();
+	test_cpu_lora_fused_adapter_to_split_base_parity();
+	test_cpu_hard_error_rejects_malformed_fused_projections();
+	test_cpu_gemma4_2d_fused_ple_model_proj_exl3();
 	return (g_fails == 0) ? 0 : 1;
 }

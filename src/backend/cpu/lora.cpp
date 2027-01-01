@@ -5,6 +5,7 @@
 #include "core/lora_types.h"
 #include "core/model_config.h"
 #include "formats/lora.h"
+#include "formats/lora_bind.h"
 #include "quant/ggml_dequant.h"
 
 #include <algorithm>
@@ -29,83 +30,82 @@ int CpuRefBackend::load_lora_adapter(uint32_t adapter_id, const LoraAdapter &ada
 	}
 	CpuLoraAdapter loaded;
 	loaded.targets.reserve(adapter.tensors.size());
+	std::vector<BoundLoraSlice> slices;
 	for (const LoraTensor &t : adapter.tensors) {
 		if (experts_only_)
 			continue;
 		if (t.key.target == LoraTarget::LmHead) {
 			if (!has_head_ || !has_lm_head_)
 				continue;
-		} else {
-			if (t.key.layer_idx < 0 ||
-			    static_cast<uint32_t>(t.key.layer_idx) < layer_start_ ||
-			    static_cast<uint32_t>(t.key.layer_idx) >= layer_end_) {
-				continue;
-			}
+		} else if (t.key.layer_idx >= 0 &&
+		           (static_cast<uint32_t>(t.key.layer_idx) < layer_start_ ||
+		            static_cast<uint32_t>(t.key.layer_idx) >= layer_end_)) {
+			continue;
 		}
 
 		bool fused_qkv = false;
 		bool fused_gu = false;
 		bool fused_qkvz = false;
-		if (t.key.layer_idx >= 0) {
+		bool fused_ba = false;
+		if (t.key.layer_idx >= 0 &&
+		    static_cast<uint32_t>(t.key.layer_idx) >= layer_start_ &&
+		    static_cast<uint32_t>(t.key.layer_idx) < layer_end_) {
 			const CpuLayerWeights &lw =
 				layers_[static_cast<size_t>(t.key.layer_idx) - layer_start_];
 			fused_qkv = lw.attn_qkv_full.ndims >= 2u;
 			fused_gu = lw.ffn_gate_up.ndims >= 2u;
 			fused_qkvz = lw.has_fused_qkvz && lw.attn_qkvz.ndims >= 2u;
-		}
-		ResolvedLoraTarget resolved{};
-		if (!resolve_lora_target_for_model(t, cfg_, fused_qkv, fused_gu, resolved, err,
-		                                   fused_qkvz))
-			return -EINVAL;
-
-		const TensorView *base = find_loaded_base_weight(resolved.base_key);
-		if (!base || base->ndims < 2u) {
-			if (err) {
-				*err = "LoRA target '" + t.canonical_name +
-				       "' does not match a loaded projection on CPU "
-				       "backend";
-			}
-			return -EINVAL;
-		}
-		if (t.rank == 0u || t.in_dim == 0u || t.out_dim == 0u ||
-		    t.a_f16.size() != static_cast<size_t>(t.rank) * static_cast<size_t>(t.in_dim) ||
-		    t.b_f16.size() !=
-		            static_cast<size_t>(t.out_dim) * static_cast<size_t>(t.rank) ||
-		    !std::isfinite(t.base_scale)) {
-			if (err) {
-				*err = "invalid LoRA payload dimensions or scale for '" +
-				       t.canonical_name + "'";
-			}
-			return -EINVAL;
-		}
-		if (base->dims[0] != t.in_dim ||
-		    static_cast<uint64_t>(resolved.out_offset) + resolved.out_dim > base->dims[1]) {
-			if (err) {
-				*err = "LoRA shape mismatch for '" + t.canonical_name +
-				       "' (adapter in=" + std::to_string(t.in_dim) +
-				       " out=" + std::to_string(t.out_dim) +
-				       " off=" + std::to_string(resolved.out_offset) +
-				       ", base in=" + std::to_string(base->dims[0]) +
-				       " out=" + std::to_string(base->dims[1]) + ")";
-			}
-			return -EINVAL;
+			fused_ba = lw.has_fused_ba && lw.ssm_ba.ndims >= 2u;
 		}
 
-		CpuLoraTarget ct;
-		ct.base_weight = base;
-		ct.base_key = resolved.base_key;
-		ct.in_dim = t.in_dim;
-		ct.out_dim = resolved.out_dim;
-		ct.out_offset = resolved.out_offset;
-		ct.rank = t.rank;
-		ct.base_scale = t.base_scale;
-		ct.a_f32.resize(t.a_f16.size());
-		for (size_t i = 0u; i < t.a_f16.size(); i++)
-			ct.a_f32[i] = f16_to_f32(t.a_f16[i]);
-		ct.b_f32.resize(t.b_f16.size());
-		for (size_t i = 0u; i < t.b_f16.size(); i++)
-			ct.b_f32[i] = f16_to_f32(t.b_f16[i]);
-		loaded.targets.push_back(std::move(ct));
+		const LayerProjectionLayout layout = make_layer_projection_layout(
+			cfg_, t.key.layer_idx, fused_qkv, fused_gu, fused_qkvz, fused_ba);
+		const int rrc = resolve_lora_bindings_for_tensor(t, layout, slices, err);
+		if (rrc != 0)
+			return rrc;
+
+		for (const BoundLoraSlice &sl : slices) {
+			const TensorView *base = find_loaded_base_weight(sl.base_key);
+			if (!base || base->ndims < 2u) {
+				if (err) {
+					*err = "LoRA target '" + t.canonical_name +
+					       "' does not match a loaded projection on CPU "
+					       "backend";
+				}
+				return -EINVAL;
+			}
+			if (base->dims[0] != sl.in_dim ||
+			    static_cast<uint64_t>(sl.out_offset) + sl.out_dim > base->dims[1] ||
+			    static_cast<uint64_t>(sl.b_row_offset) + sl.out_dim > t.out_dim) {
+				if (err) {
+					*err = "LoRA shape mismatch for '" + t.canonical_name +
+					       "' (adapter in=" + std::to_string(sl.in_dim) +
+					       " out=" + std::to_string(sl.out_dim) +
+					       " off=" + std::to_string(sl.out_offset) +
+					       ", base in=" + std::to_string(base->dims[0]) +
+					       " out=" + std::to_string(base->dims[1]) + ")";
+				}
+				return -EINVAL;
+			}
+
+			CpuLoraTarget ct;
+			ct.base_weight = base;
+			ct.base_key = sl.base_key;
+			ct.in_dim = sl.in_dim;
+			ct.out_dim = sl.out_dim;
+			ct.out_offset = sl.out_offset;
+			ct.rank = t.rank;
+			ct.base_scale = t.base_scale;
+			ct.a_f32.resize(t.a_f16.size());
+			for (size_t i = 0u; i < t.a_f16.size(); i++)
+				ct.a_f32[i] = f16_to_f32(t.a_f16[i]);
+			const size_t b_start = static_cast<size_t>(sl.b_row_offset) * t.rank;
+			const size_t b_count = static_cast<size_t>(sl.out_dim) * t.rank;
+			ct.b_f32.resize(b_count);
+			for (size_t i = 0u; i < b_count; i++)
+				ct.b_f32[i] = f16_to_f32(t.b_f16[b_start + i]);
+			loaded.targets.push_back(std::move(ct));
+		}
 	}
 
 	lora_adapters_[adapter_id] = std::move(loaded);
@@ -166,9 +166,15 @@ const TensorView *CpuRefBackend::find_loaded_base_weight(LoraSlotKey key) const
 	case LoraTarget::AttnQkv:
 		if (lw.attn_qkv_full.ndims >= 2u)
 			return &lw.attn_qkv_full;
-		if (lw.has_fused_qkvz && lw.attn_qkvz.ndims >= 2u)
-			return &lw.attn_qkvz;
 		return lw.attn_qkv.ndims >= 2u ? &lw.attn_qkv : nullptr;
+	case LoraTarget::AttnQkvz:
+		return (lw.has_fused_qkvz && lw.attn_qkvz.ndims >= 2u) ? &lw.attn_qkvz : nullptr;
+	case LoraTarget::SsmBa:
+		return (lw.has_fused_ba && lw.ssm_ba.ndims >= 2u) ? &lw.ssm_ba : nullptr;
+	case LoraTarget::SsmBeta:
+		return lw.ssm_beta.ndims >= 2u ? &lw.ssm_beta : nullptr;
+	case LoraTarget::SsmAlpha:
+		return lw.ssm_alpha.ndims >= 2u ? &lw.ssm_alpha : nullptr;
 
 	case LoraTarget::AttnGate:
 		return lw.attn_gate.ndims >= 2u ? &lw.attn_gate : nullptr;
@@ -188,10 +194,6 @@ const TensorView *CpuRefBackend::find_loaded_base_weight(LoraSlotKey key) const
 		return lw.ffn_gate_up.ndims >= 2u ? &lw.ffn_gate_up : nullptr;
 	case LoraTarget::SsmOut:
 		return lw.ssm_out.ndims >= 2u ? &lw.ssm_out : nullptr;
-	case LoraTarget::AttnQkvz:
-	case LoraTarget::SsmBa:
-	case LoraTarget::SsmBeta:
-	case LoraTarget::SsmAlpha:
 	case LoraTarget::AttnKvB:
 	case LoraTarget::LmHead:
 	case LoraTarget::Unknown:
