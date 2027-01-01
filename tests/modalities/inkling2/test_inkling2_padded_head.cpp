@@ -573,7 +573,9 @@ void test_hip_situ_admission_at_load(const std::string &gguf_path, const std::st
 	FitqExpertStore store(std::move(base));
 	auto be = create_inkling2_hip_backend(mock_lib, hsaco_path);
 	CHECK(be != nullptr);
+	const int baseline_allocs = st()->active_allocs;
 	CHECK_EQ(be->load_model(store, cfg, 0u, cfg.n_layers, true, true), -ENOTSUP);
+	CHECK_EQ(st()->active_allocs, baseline_allocs);
 	be.reset();
 	CHECK_EQ(st()->active_allocs, 0);
 	std::printf("  [PASS] HIP load_model rejects experts lacking launch_moe_gate_up_situ with "

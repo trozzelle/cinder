@@ -1031,10 +1031,12 @@ public:
 
 		const Inkling2LayerWeights &lw = w_.layers[phys];
 		const size_t nd = static_cast<size_t>(n_tokens) * cfg_.d_model;
-		split_local_out_.assign(nd, 0.0f);
-		return run_moe_routed_subset(lw, split_ffn_in_, n_tokens, split_exp_ids_,
-		                             split_exp_weights_, exp_start_, exp_end_,
-		                             split_local_out_);
+		std::vector<float> local(nd, 0.0f);
+		const int rc =
+			run_moe_routed_subset(lw, split_ffn_in_, n_tokens, split_exp_ids_,
+		                              split_exp_weights_, exp_start_, exp_end_, local);
+		split_local_out_ = (rc == 0) ? std::move(local) : std::vector<float>{};
+		return rc;
 	}
 
 	int run_layer_split_moe_finish(uint32_t visit,

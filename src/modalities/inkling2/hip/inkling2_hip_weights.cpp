@@ -331,12 +331,6 @@ int Inkling2HipBackend::upload_layer(const Inkling2LayerWeights &src, HipInkLaye
 		rc = upload_experts(src.gate_up_exps, exp_start_, exp_end_, dst.gate_up);
 	if (rc == 0)
 		rc = upload_experts(src.down_exps, exp_start_, exp_end_, dst.down);
-	if (rc == 0 && exp_start_ < exp_end_) {
-		/* The registry must offer the SiTU gate/up kernel for this expert format. */
-		const HipQuantOps *ops = quant_registry_.find(dst.gate_up.format);
-		if (!ops || !ops->launch_moe_gate_up_situ)
-			return -ENOTSUP;
-	}
 	vec(src.gate_up_scale, dst.gate_up_scale);
 	vec(src.down_scale, dst.down_scale);
 	if (rc == 0) {
@@ -354,6 +348,16 @@ int Inkling2HipBackend::upload_layer(const Inkling2LayerWeights &src, HipInkLaye
 
 int Inkling2HipBackend::upload_model(const Inkling2Weights &w)
 {
+	if (exp_start_ < exp_end_) {
+		/* Gate SiTU expert support before any prepare_format() or H2D upload. */
+		for (uint32_t l = layer_start_; l < layer_end_; l++) {
+			const HipQuantOps *ops =
+				quant_registry_.find(w.layers[l].gate_up_exps.format);
+			if (!ops || !ops->launch_moe_gate_up_situ)
+				return -ENOTSUP;
+		}
+	}
+
 	int rc = 0;
 	if (has_embed_) {
 		rc = upload_matrix(w.token_embd, token_embd_);
